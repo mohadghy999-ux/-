@@ -1,0 +1,321 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  apiRequest,
+  getMemoryToken,
+  loadStoredDeviceCredentials,
+  saveStoredDeviceCredentials,
+  setImpersonationId,
+  setMemoryToken,
+  setUnauthorizedHandler,
+} from './lib/api';
+import type { AuthSession, AuthUser, BootstrapData, DeviceAccount } from './types';
+import { useRealtime } from './hooks/useRealtime';
+import { AuthPortal } from './components/AuthPortal';
+import { StudentDashboard } from './components/StudentDashboard';
+import { AdminDashboard } from './components/AdminDashboard';
+import { OfflineBanner } from './components/PWAInstallButton';
+
+export default function App() {
+  const [bootstrap, setBootstrap] = useState<BootstrapData | null>(null);
+  const [bootstrapError, setBootstrapError] = useState<string | null>(null);
+  const [session, setSession] = useState<AuthSession | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [tokenVersion, setTokenVersion] = useState(0);
+  const [realtimeTick, setRealtimeTick] = useState(0);
+  const [deviceCreds, setDeviceCreds] = useState<{ deviceProfileId: string; deviceSecret: string } | null>(null);
+  const [deviceAccounts, setDeviceAccounts] = useState<DeviceAccount[]>([]);
+
+  const loadBootstrap = useCallback(async () => {
+    setBootstrapError(null);
+    try {
+      const data = await apiRequest<BootstrapData>('/api/public/bootstrap');
+      setBootstrap(data);
+    } catch (err) {
+      setBootstrapError(
+        err instanceof Error
+          ? err.message
+          : 'تعذر الاتصال بخادم المنصة. تأكد من تشغيل الخادم الخلفي وقاعدة البيانات.'
+      );
+    }
+  }, []);
+
+  const initDeviceProfile = useCallback(async () => {
+    const stored = loadStoredDeviceCredentials();
+    const isStandalone =
+      window.matchMedia('(display-mode: standalone)').matches ||
+      (window.navigator as unknown as { standalone?: boolean }).standalone === true;
+    const platform = isStandalone ? 'pwa' : /mobile|android|iphone|ipad/i.test(navigator.userAgent) ? 'mobile' : 'desktop';
+
+    const res = await apiRequest<{
+      deviceProfileId: string;
+      deviceSecret: string;
+      accounts: DeviceAccount[];
+    }>('/api/student-devices/init', {
+      method: 'POST',
+      body: JSON.stringify({
+        deviceProfileId: stored?.deviceProfileId,
+        deviceSecret: stored?.deviceSecret,
+        deviceLabel: platform === 'pwa' ? 'تطبيق PWA' : platform === 'mobile' ? 'هاتف محمول' : 'حاسوب مكتبي',
+        platform,
+      }),
+    });
+
+    const creds = { deviceProfileId: res.deviceProfileId, deviceSecret: res.deviceSecret };
+    saveStoredDeviceCredentials(creds);
+    setDeviceCreds(creds);
+    setDeviceAccounts(res.accounts || []);
+  }, []);
+
+  const [sessionRestored, setSessionRestored] = useState(!getMemoryToken());
+
+  const restoreSession = useCallback(async () => {
+    const existingToken = getMemoryToken();
+    if (!existingToken) {
+      setSessionRestored(true);
+      return;
+    }
+    try {
+      const me = await apiRequest<AuthSession>('/api/auth/me');
+      setSession(me);
+      if (me.impersonation?.sessionId) {
+        setImpersonationId(me.impersonation.sessionId);
+      }
+      setTokenVersion((v) => v + 1);
+    } catch {
+      setMemoryToken(null);
+      setImpersonationId(null);
+      setSession(null);
+    } finally {
+      setSessionRestored(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    setUnauthorizedHandler((msg) => {
+      setSession(null);
+      setImpersonationId(null);
+      setTokenVersion((v) => v + 1);
+      setAuthNotice(msg || 'انتهت صلاحية الجلسة، يرجى إعادة تسجيل الدخول.');
+    });
+    return () => setUnauthorizedHandler(null);
+  }, []);
+
+  useEffect(() => {
+    loadBootstrap();
+    initDeviceProfile().catch(() => undefined);
+    restoreSession();
+  }, [loadBootstrap, initDeviceProfile, restoreSession]);
+
+  useRealtime(
+    session ? (session.kind === 'team' ? 'team' : 'user') : null,
+    tokenVersion,
+    (evt) => {
+      if (
+        evt.type.startsWith('support:') ||
+        evt.type.startsWith('community:') ||
+        evt.type === 'notification:new'
+      ) {
+        setRealtimeTick((t) => t + 1);
+      }
+    }
+  );
+
+  const handleAuthenticated = async (token: string, nextSession: AuthSession) => {
+    setAuthNotice(null);
+    setMemoryToken(token);
+    setImpersonationId(null);
+    setSession(nextSession);
+    setTokenVersion((v) => v + 1);
+    await initDeviceProfile();
+  };
+
+  const handleUpdateSessionUser = (updatedUser: AuthUser) => {
+    setSession((prev) =>
+      prev
+        ? {
+            ...prev,
+            label: updatedUser.full_name,
+            user: updatedUser,
+          }
+        : prev
+    );
+  };
+
+  const handleSwitchDeviceAccount = async (targetStudentId: number) => {
+    if (!deviceCreds) return;
+    const res = await apiRequest<{
+      token: string;
+      user: NonNullable<AuthSession['user']>;
+      accounts: DeviceAccount[];
+    }>('/api/student-devices/switch', {
+      method: 'POST',
+      body: JSON.stringify({
+        deviceProfileId: deviceCreds.deviceProfileId,
+        deviceSecret: deviceCreds.deviceSecret,
+        targetStudentId,
+      }),
+    });
+    setMemoryToken(res.token);
+    setImpersonationId(null);
+    setDeviceAccounts(res.accounts);
+    setSession({
+      kind: 'user',
+      role: 'student',
+      label: res.user.full_name,
+      user: res.user,
+    });
+    setTokenVersion((v) => v + 1);
+  };
+
+  const handleAddDeviceAccount = async (username: string, password: string) => {
+    if (!deviceCreds) return;
+    const res = await apiRequest<{
+      token: string;
+      user: NonNullable<AuthSession['user']>;
+      accounts: DeviceAccount[];
+    }>('/api/student-devices/add-account', {
+      method: 'POST',
+      body: JSON.stringify({
+        deviceProfileId: deviceCreds.deviceProfileId,
+        deviceSecret: deviceCreds.deviceSecret,
+        username,
+        password,
+      }),
+    });
+    setMemoryToken(res.token);
+    setImpersonationId(null);
+    setDeviceAccounts(res.accounts);
+    setSession({
+      kind: 'user',
+      role: 'student',
+      label: res.user.full_name,
+      user: res.user,
+    });
+    setTokenVersion((v) => v + 1);
+  };
+
+  const handleRemoveDeviceAccount = async (studentId: number) => {
+    if (!deviceCreds) return;
+    const res = await apiRequest<{ accounts: DeviceAccount[] }>('/api/student-devices/remove-account', {
+      method: 'POST',
+      body: JSON.stringify({
+        deviceProfileId: deviceCreds.deviceProfileId,
+        deviceSecret: deviceCreds.deviceSecret,
+        studentId,
+      }),
+    });
+    setDeviceAccounts(res.accounts);
+    if (session?.user?.id === studentId) {
+      await handleLogout();
+    }
+  };
+
+  const handleStartImpersonation = async (studentId: number, reason: string) => {
+    const res = await apiRequest<{
+      impersonationSessionId: number;
+      studentId: number;
+      studentName: string;
+    }>('/api/team/impersonate/start', {
+      method: 'POST',
+      body: JSON.stringify({ studentId, reason }),
+    });
+    setImpersonationId(res.impersonationSessionId);
+    setSession((prev) =>
+      prev
+        ? {
+            ...prev,
+            impersonation: {
+              sessionId: res.impersonationSessionId,
+              studentId: res.studentId,
+              studentName: res.studentName,
+            },
+          }
+        : prev
+    );
+  };
+
+  const handleEndImpersonation = async () => {
+    if (session?.impersonation) {
+      await apiRequest('/api/team/impersonate/end', {
+        method: 'POST',
+        body: JSON.stringify({ impersonationSessionId: session.impersonation.sessionId }),
+      }).catch(() => undefined);
+    }
+    setImpersonationId(null);
+    setSession((prev) => (prev ? { ...prev, impersonation: null } : prev));
+  };
+
+  const handleLogout = async () => {
+    await apiRequest('/api/auth/logout', { method: 'POST' }).catch(() => undefined);
+    setMemoryToken(null);
+    setImpersonationId(null);
+    setSession(null);
+    setTokenVersion((v) => v + 1);
+  };
+
+  if (!bootstrap || !sessionRestored) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#F7F8F6] px-4 text-sm text-slate-600" dir="rtl">
+        {bootstrapError ? (
+          <div className="max-w-md w-full rounded-2xl border border-rose-200 bg-white p-6 text-center shadow-sm space-y-3">
+            <p className="font-bold text-rose-700">تعذر تحميل بيانات المنصة</p>
+            <p className="text-xs leading-6 text-slate-600">{bootstrapError}</p>
+            <button
+              type="button"
+              onClick={() => {
+                loadBootstrap();
+                initDeviceProfile().catch(() => undefined);
+              }}
+              className="rounded-xl bg-emerald-700 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-800 cursor-pointer"
+            >
+              إعادة المحاولة
+            </button>
+          </div>
+        ) : (
+          <span>جاري تهيئة منصة دار القرآن الكريم...</span>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <>
+      {!session ? (
+        <AuthPortal
+          bootstrap={bootstrap}
+          deviceAccounts={deviceAccounts}
+          deviceCreds={deviceCreds}
+          authNotice={authNotice}
+          onClearAuthNotice={() => setAuthNotice(null)}
+          onAuthenticated={handleAuthenticated}
+          onQuickSwitchDeviceAccount={handleSwitchDeviceAccount}
+          onRefreshBootstrap={loadBootstrap}
+        />
+      ) : session.role === 'student' || session.impersonation ? (
+        <StudentDashboard
+          session={session}
+          deviceAccounts={deviceAccounts}
+          deviceCreds={deviceCreds}
+          groups={bootstrap.groups}
+          realtimeTick={realtimeTick}
+          onSwitchAccount={handleSwitchDeviceAccount}
+          onAddDeviceAccount={handleAddDeviceAccount}
+          onRemoveDeviceAccount={handleRemoveDeviceAccount}
+          onUpdateUser={handleUpdateSessionUser}
+          onEndImpersonation={session.impersonation ? handleEndImpersonation : undefined}
+          onLogout={handleLogout}
+        />
+      ) : (
+        <AdminDashboard
+          session={session}
+          realtimeTick={realtimeTick}
+          persistentDbConfigured={bootstrap.persistentDbConfigured}
+          onUpdateUser={handleUpdateSessionUser}
+          onStartImpersonation={handleStartImpersonation}
+          onLogout={handleLogout}
+        />
+      )}
+      <OfflineBanner />
+    </>
+  );
+}
