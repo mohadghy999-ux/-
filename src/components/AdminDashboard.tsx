@@ -12,6 +12,7 @@ import {
   Database,
   Eye,
   FileBarChart,
+  Film,
   FolderKanban,
   Gift,
   GraduationCap,
@@ -34,6 +35,7 @@ import {
   Trash2,
   UserCheck,
   UserCog,
+  UserPlus,
   Users,
   Wrench,
   X,
@@ -45,6 +47,7 @@ import { SupportChatPanel } from './SupportChatPanel';
 import { CommunityChatPanel } from './CommunityChatPanel';
 import { PWAInstallButton } from './PWAInstallButton';
 import { AIVoiceAssistant } from './AIVoiceAssistant';
+import { PlatformTourVideoModal } from './PlatformTourVideoModal';
 
 function getClientAcademyDateCairo(): string {
   const shifted = new Date(Date.now() - 3 * 60 * 60 * 1000);
@@ -63,6 +66,7 @@ interface AdminDashboardProps {
   onRefreshBootstrap?: () => Promise<void> | void;
   onUpdateUser?: (user: AuthUser) => void;
   onStartImpersonation: (studentId: number, reason: string) => Promise<void>;
+  onExitToAccountPortal?: () => Promise<void>;
   onLogout: () => Promise<void>;
 }
 
@@ -118,6 +122,8 @@ interface AdminOverviewData {
     must_attend: number;
     points_balance: number;
     created_at: string;
+    last_login_at?: string | null;
+    active_session_count?: number;
   }>;
   teachers: Array<{
     id: number;
@@ -227,6 +233,11 @@ interface AdminOverviewData {
   }>;
   teamAccessInfo?: { is_enabled: number; rotated_at: string | null; updated_at: string };
   sheikhOwner?: { id: number; full_name: string; phone: string; status: string; created_at: string } | null;
+  dbInfo?: {
+    engine: 'postgresql' | 'sqlite';
+    envName: string | null;
+    serverless: boolean;
+  };
 }
 
 interface DatabaseStatus {
@@ -247,6 +258,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onRefreshBootstrap,
   onUpdateUser,
   onStartImpersonation,
+  onExitToAccountPortal,
   onLogout,
 }) => {
   const isTeam = session.role === 'team';
@@ -259,6 +271,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [dbStatus, setDbStatus] = useState<DatabaseStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [maintenanceToggling, setMaintenanceToggling] = useState(false);
+  const [showTourVideo, setShowTourVideo] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -384,6 +397,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   useEffect(() => {
     loadOverview();
   }, [loadOverview, realtimeTick]);
+
+  // Keep Admin/Sheikh dashboard synced across mobile APK & serverless instances
+  useEffect(() => {
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        loadOverview();
+      }
+    }, 15_000);
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        loadOverview();
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [loadOverview]);
 
   // Automatic daily rollover refresh at 3:00 AM Cairo time
   useEffect(() => {
@@ -935,6 +969,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowTourVideo(true)}
+              className="inline-flex items-center gap-1.5 rounded-full bg-sky-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-sky-700 whitespace-nowrap shrink-0 cursor-pointer"
+              title="فيديو شرح المنصة بالذكاء الاصطناعي"
+            >
+              <Film className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">فيديو شرح المنصة</span>
+              <span className="sm:hidden">فيديو الشرح</span>
+            </button>
             <PWAInstallButton />
             {!isTeacher && (
               <button
@@ -983,6 +1027,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <RefreshCw className="h-3.5 w-3.5 text-sky-500" />
               تحديث
             </button>
+            {onExitToAccountPortal && (
+              <button
+                type="button"
+                onClick={() => void onExitToAccountPortal()}
+                className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3.5 py-1.5 text-xs font-bold text-emerald-800 hover:bg-emerald-100 whitespace-nowrap shrink-0 cursor-pointer"
+                title="الخروج للوحة الحسابات لإضافة أو فتح حساب آخر"
+              >
+                <UserPlus className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">إضافة حساب</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onLogout}
@@ -1498,6 +1553,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       </div>
                     </div>
 
+                    {data.dbInfo?.engine === 'sqlite' && (
+                      <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900">
+                        تعمل المنصة حالياً بقاعدة بيانات محلية (SQLite) على هذا الرابط فقط. لظهور الطلاب المسجلين من تطبيق الموبايل (APK) أو رابط آخر لدى الشيخ مباشرة، تأكد من فتح نفس رابط الـ APK أو ربط قاعدة بيانات PostgreSQL السحابية المشتركة.
+                      </div>
+                    )}
+
                     {data.students.length === 0 ? (
                       <p className="text-sm text-slate-500">لا يوجد طلاب مسجلون حتى الآن.</p>
                     ) : (
@@ -1553,6 +1614,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                         </div>
                                         <div className="text-[11px] text-slate-400 font-mono-num" dir="ltr">
                                           {st.student_code} · {st.username}
+                                        </div>
+                                        <div className="mt-0.5 text-[11px] font-medium">
+                                          {Number(st.active_session_count || 0) > 0 ? (
+                                            <span className="text-emerald-700">
+                                              جلسة نشطة {st.last_login_at ? `· ${formatArabicDateTime(st.last_login_at)}` : ''}
+                                            </span>
+                                          ) : st.last_login_at ? (
+                                            <span className="text-slate-400">آخر دخول: {formatArabicDateTime(st.last_login_at)}</span>
+                                          ) : (
+                                            <span className="text-slate-400">لم يسجل دخولاً بعد</span>
+                                          )}
                                         </div>
                                       </div>
                                     </td>
@@ -3322,6 +3394,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </form>
         </div>
       )}
+      <PlatformTourVideoModal
+        open={showTourVideo}
+        initialFocusRole={isTeam ? 'team' : 'sheikh_teacher'}
+        onClose={() => setShowTourVideo(false)}
+      />
     </div>
   );
 };

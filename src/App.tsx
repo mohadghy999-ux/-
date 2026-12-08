@@ -142,7 +142,8 @@ export default function App() {
       if (
         evt.type.startsWith('support:') ||
         evt.type.startsWith('community:') ||
-        evt.type === 'notification:new'
+        evt.type === 'notification:new' ||
+        evt.type === 'platform:data_changed'
       ) {
         setRealtimeTick((t) => t + 1);
       }
@@ -282,6 +283,11 @@ export default function App() {
     setTokenVersion((v) => v + 1);
   };
 
+  const handleExitToAccountPortal = async () => {
+    await handleLogout();
+    setAuthNotice('اختر نوع الحساب الذي تريد إضافته أو تسجيل الدخول إليه (طالب، معلم، شيخ، أو فريق العمل).');
+  };
+
   if (!bootstrap || !sessionRestored) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[#F7F8F6] px-4 text-sm text-slate-600" dir="rtl">
@@ -342,6 +348,7 @@ export default function App() {
           onRemoveDeviceAccount={handleRemoveDeviceAccount}
           onUpdateUser={handleUpdateSessionUser}
           onEndImpersonation={session.impersonation ? handleEndImpersonation : undefined}
+          onExitToAccountPortal={handleExitToAccountPortal}
           onLogout={handleLogout}
         />
       ) : (
@@ -352,6 +359,7 @@ export default function App() {
           onRefreshBootstrap={loadBootstrap}
           onUpdateUser={handleUpdateSessionUser}
           onStartImpersonation={handleStartImpersonation}
+          onExitToAccountPortal={handleExitToAccountPortal}
           onLogout={handleLogout}
         />
       )}

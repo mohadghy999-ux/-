@@ -25,7 +25,14 @@ import {
   runAutoAbsenceJob,
 } from './pointsAndAttendance.ts';
 import { broadcastCommunityEvent, broadcastSupportEvent } from './realtime.ts';
-import { askQuranAssistant, synthesizeArabicSpeech, transcribeArabicVoice } from './ai.ts';
+import {
+  askQuranAssistant,
+  generatePlatformTourScript,
+  synthesizeArabicSpeech,
+  synthesizeTourSceneAudio,
+  transcribeArabicVoice,
+  type TourFocusRole,
+} from './ai.ts';
 
 interface AuthContext {
   kind: 'team' | 'user';
@@ -505,6 +512,8 @@ export function registerRoutes(app: Express): void {
         details: `اسم المستخدم التلقائي: ${username}`,
       });
 
+      broadcastCommunityEvent('platform:data_changed', { reason: 'teacher_registered', teacherId });
+
       res.status(201).json({
         message: 'تم إنشاء حساب المعلم بنجاح. حسابك بانتظار موافقة الشيخ أو فريق التطوير.',
         username,
@@ -724,6 +733,8 @@ export function registerRoutes(app: Express): void {
         studentId
       );
 
+      broadcastCommunityEvent('platform:data_changed', { reason: 'student_registered', studentId });
+
       res.status(201).json({
         message: 'تم إنشاء وتفعيل حساب الطالب فوراً بنجاح.',
         token,
@@ -743,7 +754,9 @@ export function registerRoutes(app: Express): void {
         return;
       }
 
-      const student = await db.get<{
+      const loginIdent = username.trim();
+      const phoneCand = normalizePhone(loginIdent);
+      const candidates = await db.all<{
         id: number;
         student_code: string;
         role: string;
@@ -760,12 +773,19 @@ export function registerRoutes(app: Express): void {
       }>(
         `SELECT id, student_code, role, full_name, phone, username, password_hash, status,
                 age, memorization_level, is_khatem, group_id, avatar_url
-         FROM users WHERE role = 'student' AND username = ?`,
-        username.trim()
+         FROM users
+         WHERE role = 'student'
+           AND (LOWER(username) = LOWER(?) OR LOWER(student_code) = LOWER(?) OR full_name = ? OR phone = ?)`,
+        loginIdent,
+        loginIdent,
+        loginIdent,
+        phoneCand || loginIdent
       );
 
-      if (!student || !verifySecret(password, student.password_hash)) {
-        res.status(401).json({ error: 'اسم المستخدم أو كلمة المرور غير صحيحة.' });
+      const student = candidates.find((c) => verifySecret(password, c.password_hash));
+
+      if (!student) {
+        res.status(401).json({ error: 'بيانات الدخول أو كلمة المرور غير صحيحة.' });
         return;
       }
 
@@ -775,6 +795,7 @@ export function registerRoutes(app: Express): void {
       }
 
       const token = await issueUserSession(student.id);
+      broadcastCommunityEvent('platform:data_changed', { reason: 'student_login', studentId: student.id });
       const { password_hash: _ph, ...safeUser } = student;
       res.json({ token, user: safeUser });
     })
@@ -1143,6 +1164,7 @@ export function registerRoutes(app: Express): void {
       );
 
       const token = await issueUserSession(student.id, deviceProfileId);
+      broadcastCommunityEvent('platform:data_changed', { reason: 'student_switch', studentId: student.id });
       res.json({
         token,
         user: student,
@@ -1834,15 +1856,19 @@ export function registerRoutes(app: Express): void {
     ah(async (req: AuthenticatedRequest, res) => {
       const todayCairo = getAcademyDateString();
 
+      const nowIso = new Date().toISOString();
       const students = await db.all<Record<string, unknown>>(
         `SELECT u.id, u.student_code, u.full_name, u.phone, u.username, u.status,
                 u.age, u.memorization_level, u.is_khatem, u.group_id, u.must_attend, u.created_at,
                 g.name as group_name,
-                COALESCE((SELECT SUM(amount) FROM points_transactions pt WHERE pt.student_id = u.id), 0) as points_balance
+                COALESCE((SELECT SUM(amount) FROM points_transactions pt WHERE pt.student_id = u.id), 0) as points_balance,
+                (SELECT MAX(us.created_at) FROM user_sessions us WHERE us.user_id = u.id) as last_login_at,
+                (SELECT COUNT(*) FROM user_sessions us WHERE us.user_id = u.id AND us.revoked_at IS NULL AND us.expires_at > ?) as active_session_count
          FROM users u
          LEFT JOIN groups g ON g.id = u.group_id
          WHERE u.role = 'student'
-         ORDER BY u.created_at DESC`
+         ORDER BY u.created_at DESC`,
+        nowIso
       );
 
       const teachers = await db.all<Record<string, unknown>>(
@@ -1997,6 +2023,11 @@ export function registerRoutes(app: Express): void {
         recentMemorization,
         studentWirds,
         assignments,
+        dbInfo: {
+          engine: isPostgresMode() ? 'postgresql' : 'sqlite',
+          envName: getActivePostgresEnvName(),
+          serverless: isServerlessRuntime(),
+        },
         ...extra,
       });
     })
@@ -3123,6 +3154,112 @@ export function registerRoutes(app: Express): void {
         return;
       }
       res.json({ audioBase64, audioMimeType: 'audio/wav' });
+    })
+  );
+
+  const tourRateBuckets = new Map<string, number[]>();
+  function checkTourRateLimit(ip: string, bucket: 'script' | 'audio', maxHits: number): boolean {
+    const key = `${bucket}:${ip}`;
+    const nowMs = Date.now();
+    const recent = (tourRateBuckets.get(key) || []).filter((ts) => nowMs - ts < 5 * 60_000);
+    if (recent.length >= maxHits) {
+      tourRateBuckets.set(key, recent);
+      return false;
+    }
+    recent.push(nowMs);
+    tourRateBuckets.set(key, recent);
+    return true;
+  }
+
+  async function resolveOptionalRole(req: Request): Promise<'team' | 'sheikh' | 'teacher' | 'student' | null> {
+    const token = getBearerToken(req);
+    if (!token) return null;
+    const tokenHash = hashToken(token);
+    const now = new Date().toISOString();
+    const teamSess = await db.get<{ id: number }>(
+      'SELECT id FROM team_sessions WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?',
+      tokenHash,
+      now
+    );
+    if (teamSess) return 'team';
+    const userSess = await db.get<{ role: 'sheikh' | 'teacher' | 'student'; status: string }>(
+      `SELECT u.role, u.status
+       FROM user_sessions s JOIN users u ON u.id = s.user_id
+       WHERE s.token_hash = ? AND s.revoked_at IS NULL AND s.expires_at > ?`,
+      tokenHash,
+      now
+    );
+    if (userSess && userSess.status === 'active') return userSess.role;
+    return null;
+  }
+
+  app.post(
+    '/api/ai/tour-video/script',
+    ah(async (req, res) => {
+      const callerRole = await resolveOptionalRole(req);
+      if (callerRole !== 'team' && (await isPlatformMaintenanceActive())) {
+        res.status(503).json(MAINTENANCE_ERROR_PAYLOAD);
+        return;
+      }
+      const settings = await db.get<{ ai_enabled: number }>('SELECT ai_enabled FROM platform_settings WHERE id = 1');
+      if (settings && !settings.ai_enabled && callerRole !== 'sheikh' && callerRole !== 'team') {
+        res.status(403).json({ error: 'ميزة الذكاء الاصطناعي معطّلة حالياً من قِبل الإدارة.' });
+        return;
+      }
+      if (!checkTourRateLimit(getClientIp(req), 'script', 15)) {
+        res.status(429).json({ error: 'تم إرسال عدد كبير من الطلبات. يرجى الانتظار قليلاً والمحاولة مجدداً.' });
+        return;
+      }
+
+      const rawFocus = req.body?.focusRole;
+      const focusRole: TourFocusRole =
+        typeof rawFocus === 'string' && ['all', 'sheikh_teacher', 'student', 'team'].includes(rawFocus)
+          ? (rawFocus as TourFocusRole)
+          : 'all';
+
+      try {
+        const script = await generatePlatformTourScript({ focusRole });
+        res.json(script);
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'تعذر توليد سيناريو فيديو الشرح بالذكاء الاصطناعي.',
+        });
+      }
+    })
+  );
+
+  app.post(
+    '/api/ai/tour-video/audio',
+    ah(async (req, res) => {
+      const callerRole = await resolveOptionalRole(req);
+      if (callerRole !== 'team' && (await isPlatformMaintenanceActive())) {
+        res.status(503).json(MAINTENANCE_ERROR_PAYLOAD);
+        return;
+      }
+      const settings = await db.get<{ ai_enabled: number }>('SELECT ai_enabled FROM platform_settings WHERE id = 1');
+      if (settings && !settings.ai_enabled && callerRole !== 'sheikh' && callerRole !== 'team') {
+        res.status(403).json({ error: 'ميزة الذكاء الاصطناعي معطّلة حالياً من قِبل الإدارة.' });
+        return;
+      }
+      if (!checkTourRateLimit(getClientIp(req), 'audio', 90)) {
+        res.status(429).json({ error: 'تم تجاوز حد طلبات الصوت المؤقت. يرجى الانتظار قليلاً.' });
+        return;
+      }
+
+      const { text } = req.body || {};
+      if (typeof text !== 'string' || !text.trim() || text.length > 1200) {
+        res.status(400).json({ error: 'نص التعليق الصوتي غير صالح.' });
+        return;
+      }
+
+      try {
+        const audioBase64 = await synthesizeTourSceneAudio(text.trim());
+        res.json({ audioBase64, audioMimeType: 'audio/wav' });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'تعذر توليد التعليق الصوتي للمشهد.',
+        });
+      }
     })
   );
 

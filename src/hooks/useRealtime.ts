@@ -36,8 +36,16 @@ export function useRealtime(
 
     const connect = () => {
       if (closedByCleanup) return;
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const url = `${proto}//${window.location.host}/ws`;
+      const apiBase = ((import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_API_BASE_URL || '').trim();
+      let url = '';
+      if (apiBase && /^https?:\/\//i.test(apiBase)) {
+        const parsed = new URL(apiBase);
+        const wsProto = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+        url = `${wsProto}//${parsed.host}/ws`;
+      } else {
+        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        url = `${proto}//${window.location.host}/ws`;
+      }
       ws = new WebSocket(url);
 
       ws.onopen = () => {

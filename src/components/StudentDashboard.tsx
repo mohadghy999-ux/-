@@ -6,6 +6,7 @@ import {
   Bell,
   BookOpen,
   CalendarCheck,
+  Film,
   Flame,
   Gift,
   LifeBuoy,
@@ -27,6 +28,7 @@ import { SupportChatPanel } from './SupportChatPanel';
 import { CommunityChatPanel } from './CommunityChatPanel';
 import { PWAInstallButton } from './PWAInstallButton';
 import { AIVoiceAssistant } from './AIVoiceAssistant';
+import { PlatformTourVideoModal } from './PlatformTourVideoModal';
 
 interface StudentDashboardProps {
   session: AuthSession;
@@ -39,6 +41,7 @@ interface StudentDashboardProps {
   onRemoveDeviceAccount: (studentId: number) => Promise<void>;
   onUpdateUser?: (user: AuthUser) => void;
   onEndImpersonation?: () => Promise<void>;
+  onExitToAccountPortal?: () => Promise<void>;
   onLogout: () => Promise<void>;
 }
 
@@ -145,6 +148,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   onRemoveDeviceAccount,
   onUpdateUser,
   onEndImpersonation,
+  onExitToAccountPortal,
   onLogout,
 }) => {
   const [activeTab, setActiveTab] = useState<StudentTab>('overview');
@@ -172,6 +176,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   const [addPassword, setAddPassword] = useState('');
   const [switchError, setSwitchError] = useState<string | null>(null);
   const [switching, setSwitching] = useState(false);
+  const [showTourVideo, setShowTourVideo] = useState(false);
 
   const loadDashboard = useCallback(async () => {
     setError(null);
@@ -349,6 +354,14 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             </div>
           </div>
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowTourVideo(true)}
+              className="inline-flex items-center gap-1 rounded-xl bg-sky-600 px-2.5 py-1.5 text-[11px] font-bold text-white whitespace-nowrap"
+            >
+              <Film className="h-3.5 w-3.5" />
+              فيديو الشرح
+            </button>
             {!isImpersonated && (
               <button
                 type="button"
@@ -435,18 +448,45 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             </div>
 
             {!isImpersonated && (
-              <button
-                type="button"
-                onClick={() => {
-                  setSwitchError(null);
-                  setShowSwitcher(true);
-                }}
-                className="flex w-full items-center justify-center gap-2 rounded-2xl bg-gradient-to-l from-[#A855F7] to-[#8B5CF6] px-4 py-2.5 text-xs font-bold text-white shadow-xs transition hover:opacity-95 cursor-pointer"
-              >
-                <ArrowLeftRight className="h-3.5 w-3.5" />
-                تبديل الحساب ({deviceAccounts.length}/3)
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSwitchError(null);
+                    setShowSwitcher(true);
+                  }}
+                  className="flex w-full items-center justify-center gap-2 rounded-2xl bg-gradient-to-l from-[#A855F7] to-[#8B5CF6] px-4 py-2.5 text-xs font-bold text-white shadow-xs transition hover:opacity-95 cursor-pointer"
+                >
+                  <ArrowLeftRight className="h-3.5 w-3.5" />
+                  تبديل الحساب ({deviceAccounts.length}/3)
+                </button>
+                {onExitToAccountPortal && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      void onExitToAccountPortal();
+                    }}
+                    className="flex w-full items-center justify-center gap-2 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-2 text-xs font-bold text-emerald-800 transition hover:bg-emerald-100 whitespace-nowrap cursor-pointer"
+                  >
+                    <UserPlus className="h-3.5 w-3.5" />
+                    إضافة حساب آخر
+                  </button>
+                )}
+              </>
             )}
+
+            <button
+              type="button"
+              onClick={() => {
+                setShowTourVideo(true);
+                setMobileMenuOpen(false);
+              }}
+              className="flex w-full items-center justify-center gap-2 rounded-2xl bg-sky-600 px-4 py-2.5 text-xs font-bold text-white shadow-xs transition hover:bg-sky-700 whitespace-nowrap cursor-pointer"
+            >
+              <Film className="h-3.5 w-3.5" />
+              فيديو شرح المنصة (AI)
+            </button>
 
             <button
               type="button"
@@ -1259,24 +1299,26 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             </div>
 
             {!showAddForm ? (
-              <div className="pt-2">
-                {deviceAccounts.length >= 3 ? (
-                  <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-900">
-                    تم الوصول للحد الأقصى (3 حسابات طلاب على هذا الجهاز). لا يمكن إضافة حساب رابع إلا بعد إزالة أحد الحسابات الحالية من الجهاز.
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => {
+              <div className="pt-2 space-y-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowSwitcher(false);
+                    if (onExitToAccountPortal) {
+                      void onExitToAccountPortal();
+                    } else {
                       setSwitchError(null);
                       setShowAddForm(true);
-                    }}
-                    className="flex w-full items-center justify-center gap-2 rounded-lg border border-emerald-700/30 bg-emerald-50 py-2 text-sm font-semibold text-emerald-900 hover:bg-emerald-100"
-                  >
-                    <UserPlus className="h-4 w-4" />
-                    إضافة حساب آخر
-                  </button>
-                )}
+                    }
+                  }}
+                  className="flex w-full items-center justify-center gap-2 rounded-lg border border-emerald-700/30 bg-emerald-50 py-2.5 text-sm font-semibold text-emerald-900 hover:bg-emerald-100 cursor-pointer"
+                >
+                  <UserPlus className="h-4 w-4" />
+                  إضافة حساب (الخروج للوحة الحسابات)
+                </button>
+                <p className="text-[11px] text-center text-slate-500">
+                  يخرجك لبوابة الحسابات بالخارج لتسجيل أو إضافة طالب أو معلم أو شيخ أو فريق عمل
+                </p>
               </div>
             ) : (
               <form onSubmit={handleAddAccountSubmit} className="space-y-3 border-t border-slate-100 pt-3">
@@ -1320,6 +1362,11 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
           </div>
         </div>
       )}
+      <PlatformTourVideoModal
+        open={showTourVideo}
+        initialFocusRole="student"
+        onClose={() => setShowTourVideo(false)}
+      />
     </div>
   );
 };

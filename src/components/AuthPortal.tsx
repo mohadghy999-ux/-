@@ -1,11 +1,11 @@
 import React, { useState } from 'react';
 import {
-  ArrowRight,
   BookOpen,
   Check,
   Copy,
   Eye,
   EyeOff,
+  Film,
   GraduationCap,
   KeyRound,
   Lock,
@@ -17,6 +17,7 @@ import {
 import { apiRequest, setMemoryToken } from '../lib/api';
 import type { AuthSession, BootstrapData, DeviceAccount } from '../types';
 import { PWAInstallButton } from './PWAInstallButton';
+import { PlatformTourVideoModal } from './PlatformTourVideoModal';
 
 type SelectedRole = 'student' | 'sheikh' | 'teacher' | 'team';
 
@@ -47,6 +48,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [copiedText, setCopiedText] = useState<string | null>(null);
   const [showPassword, setShowPassword] = useState(false);
+  const [showTourVideo, setShowTourVideo] = useState(false);
 
   // Registration success screens
   const [teacherCreated, setTeacherCreated] = useState<{ username: string; message: string } | null>(null);
@@ -321,7 +323,15 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setShowTourVideo(true)}
+              className="inline-flex items-center gap-1.5 rounded-full bg-sky-600 px-3.5 py-2 text-xs font-bold text-white shadow-xs transition hover:bg-sky-700 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Film className="h-3.5 w-3.5" />
+              فيديو شرح المنصة (AI)
+            </button>
             <PWAInstallButton />
             {selectedRole !== 'team' && (selectedRole !== 'sheikh' || !bootstrap.sheikhExists) && (
               <button
@@ -330,7 +340,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                   setError(null);
                   setMode(mode === 'login' ? 'register' : 'login');
                 }}
-                className="inline-flex items-center gap-1.5 rounded-full bg-white px-4 py-2 text-xs font-bold text-slate-700 shadow-[0_4px_16px_rgba(15,23,42,0.06)] transition hover:bg-slate-50 cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-full bg-white px-4 py-2 text-xs font-bold text-slate-700 shadow-[0_4px_16px_rgba(15,23,42,0.06)] transition hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Sparkles className="h-3.5 w-3.5 text-amber-500" />
                 {mode === 'login' ? 'ما عنديش حساب' : 'عندي حساب بالفعل'}
@@ -367,42 +377,30 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
             </p>
           </div>
 
-          {/* Calm Account Type Switcher Pills */}
-          {selectedRole !== 'team' ? (
-            <div className="mt-6 grid grid-cols-3 gap-1.5 rounded-2xl bg-[#F3F6F9] p-1.5">
-              {(
-                [
-                  { id: 'student', label: 'طالب' },
-                  { id: 'teacher', label: 'معلم' },
-                  { id: 'sheikh', label: 'شيخ' },
-                ] as const
-              ).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => selectRoleTab(tab.id)}
-                  className={`rounded-xl py-2 text-xs font-bold transition-all cursor-pointer ${
-                    selectedRole === tab.id
-                      ? 'bg-white text-[#0096D6] shadow-xs'
-                      : 'text-slate-500 hover:text-slate-800'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              ))}
-            </div>
-          ) : (
-            <div className="mt-5 flex justify-center">
+          {/* Calm Account Type Switcher Pills (all 4 roles including Team) */}
+          <div className="mt-6 grid grid-cols-4 gap-1.5 rounded-2xl bg-[#F3F6F9] p-1.5">
+            {(
+              [
+                { id: 'student', label: 'طالب' },
+                { id: 'teacher', label: 'معلم' },
+                { id: 'sheikh', label: 'شيخ' },
+                { id: 'team', label: 'فريق العمل' },
+              ] as const
+            ).map((tab) => (
               <button
+                key={tab.id}
                 type="button"
-                onClick={() => selectRoleTab('student')}
-                className="inline-flex items-center gap-1.5 rounded-full bg-[#F3F6F9] px-4 py-1.5 text-xs font-bold text-slate-600 hover:text-slate-900 cursor-pointer"
+                onClick={() => selectRoleTab(tab.id)}
+                className={`rounded-xl py-2 px-1 text-[11px] sm:text-xs font-bold whitespace-nowrap transition-all cursor-pointer ${
+                  selectedRole === tab.id
+                    ? 'bg-white text-[#0096D6] shadow-xs'
+                    : 'text-slate-500 hover:text-slate-800'
+                }`}
               >
-                <ArrowRight className="h-3.5 w-3.5" />
-                العودة لدخول المنصة
+                {tab.label}
               </button>
-            </div>
-          )}
+            ))}
+          </div>
 
           {authNotice && !error && (
             <div className="mt-4 flex items-center justify-between gap-2 rounded-2xl bg-amber-50 px-4 py-3 text-xs font-semibold text-amber-800 border border-amber-100">
@@ -943,20 +941,38 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                   </button>
                 </div>
               )}
-
-              <div>
-                <button
-                  type="button"
-                  onClick={() => selectRoleTab('team')}
-                  className="text-[11px] font-medium text-slate-400 hover:text-slate-600 underline underline-offset-4 cursor-pointer"
-                >
-                  دخول فريق العمل
-                </button>
-              </div>
             </div>
           )}
         </div>
+
+        <button
+          type="button"
+          onClick={() => setShowTourVideo(true)}
+          className="mt-5 flex w-full max-w-[440px] items-center justify-between gap-3 rounded-2xl border border-sky-200 bg-white/95 px-5 py-3.5 text-right shadow-sm transition hover:border-sky-400 hover:bg-sky-50/60 cursor-pointer"
+        >
+          <span className="flex items-center gap-3 min-w-0">
+            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-sky-600 text-white">
+              <Film className="h-5 w-5" />
+            </span>
+            <span className="min-w-0">
+              <span className="block text-xs sm:text-sm font-extrabold text-slate-900">
+                فيديو شرح المنصة بالكامل بالذكاء الاصطناعي
+              </span>
+              <span className="block text-[11px] text-slate-500 truncate">
+                مشاهدة تفاعلية بالصوت العربي + إمكانية تحميل الفيديو
+              </span>
+            </span>
+          </span>
+          <span className="rounded-xl bg-sky-100 px-3 py-1.5 text-xs font-bold text-sky-800 whitespace-nowrap shrink-0">
+            تشغيل
+          </span>
+        </button>
       </main>
+      <PlatformTourVideoModal
+        open={showTourVideo}
+        initialFocusRole="all"
+        onClose={() => setShowTourVideo(false)}
+      />
     </div>
   );
 };

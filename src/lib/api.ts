@@ -118,6 +118,8 @@ export function setMaintenanceHandler(cb: (() => void) | null): void {
   onMaintenanceCallback = cb;
 }
 
+const API_BASE = ((import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_API_BASE_URL || '').replace(/\/+$/, '');
+
 export async function apiRequest<T = unknown>(
   path: string,
   options: RequestInit = {}
@@ -134,7 +136,9 @@ export async function apiRequest<T = unknown>(
     headers.set('X-Impersonate-Session', String(activeImpersonationId));
   }
 
-  const res = await fetch(path, {
+  const targetUrl = path.startsWith('http') ? path : `${API_BASE}${path}`;
+  const res = await fetch(targetUrl, {
+    cache: 'no-store',
     ...options,
     headers,
   });

@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { GoogleGenAI, Type, type Content, type FunctionDeclaration } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type, type Content, type FunctionDeclaration } from '@google/genai';
 import { db, logAudit, logTechnical } from './db.ts';
 import { createNotification, markStudentAttendance } from './pointsAndAttendance.ts';
 import { getAcademyDateString, hashSecret, normalizePhone } from './security.ts';
@@ -20,6 +20,7 @@ function getAiClient(): GoogleGenAI | null {
     cachedAi = new GoogleGenAI({
       apiKey,
       httpOptions: {
+        timeout: 20_000,
         headers: {
           'User-Agent': 'aistudio-build',
         },
@@ -38,6 +39,7 @@ function getTtsClient(): GoogleGenAI | null {
       apiKey,
       apiVersion: 'v1beta',
       httpOptions: {
+        timeout: 20_000,
         headers: {
           'User-Agent': 'aistudio-build',
         },
@@ -1374,3 +1376,398 @@ export async function askQuranAssistant(params: {
     throw new Error('تعذر الحصول على رد من المساعد الذكي حالياً. يرجى المحاولة لاحقاً.');
   }
 }
+
+export type TourSceneKey =
+  | 'intro_auth'
+  | 'sheikh_security'
+  | 'wirds_grading'
+  | 'attendance_cron'
+  | 'points_rewards'
+  | 'ai_voice_control'
+  | 'community_support'
+  | 'team_database_lock';
+
+export type TourFocusRole = 'all' | 'sheikh_teacher' | 'student' | 'team';
+
+export interface PlatformTourScene {
+  id: string;
+  sceneKey: TourSceneKey;
+  title: string;
+  badge: string;
+  summaryPoints: string[];
+  narration: string;
+  durationHintSec: number;
+}
+
+export interface PlatformTourScript {
+  title: string;
+  subtitle: string;
+  focusRole: TourFocusRole;
+  model: string;
+  scriptSource?: 'gemini_live' | 'curated_fallback';
+  modelNotice?: string | null;
+  scenes: PlatformTourScene[];
+}
+
+const VALID_SCENE_KEYS: TourSceneKey[] = [
+  'intro_auth',
+  'sheikh_security',
+  'wirds_grading',
+  'attendance_cron',
+  'points_rewards',
+  'ai_voice_control',
+  'community_support',
+  'team_database_lock',
+];
+
+function buildCuratedPlatformTourScript(
+  academyName: string,
+  focusRole: TourFocusRole
+): PlatformTourScript {
+  const allScenes: PlatformTourScene[] = [
+    {
+      id: 'scene_1_intro_auth',
+      sceneKey: 'intro_auth',
+      title: 'بوابة الدخول وتعدد الحسابات وتطبيق الموبايل',
+      badge: 'بوابة الدخول',
+      summaryPoints: [
+        'دخول مستقل للطالب والمعلم والشيخ وفريق التطوير',
+        'ربط حتى 3 حسابات طلاب على نفس الجهاز والتبديل الفوري',
+        'دعم التثبيت كتطبيق PWA متجاوب على الهاتف والحاسوب',
+      ],
+      narration:
+        'أهلاً بكم في منصة تحفيظ القرآن الكريم. تبدأ التجربة من بوابة الدخول الموحدة التي توفر أربع بوابات مستقلة للطالب والمعلم وفضيلة الشيخ وفريق التطوير. كما يمكن لولي الأمر ربط حتى ثلاثة حسابات طلاب على نفس الجهاز والتبديل بينها فوراً وتثبيت المنصة كتطبيق على الهاتف.',
+      durationHintSec: 15,
+    },
+    {
+      id: 'scene_2_sheikh_security',
+      sceneKey: 'sheikh_security',
+      title: 'لوحة الشيخ المالك وحماية الصلاحيات',
+      badge: 'القيادة والأمان',
+      summaryPoints: [
+        'ملكية حصرية محمية بالكامل لفضيلة الشيخ المالك',
+        'منع أي تعديل أو حذف لحساب الشيخ من أي طرف',
+        'تدوير رمز دخول فريق التطوير والتحكم بفتح التسجيل',
+      ],
+      narration:
+        'في لوحة المشرف العام يمتلك فضيلة الشيخ السيطرة الكاملة على المنصة، مع حماية تقنية تمنع أي جهة أخرى من تعديل حسابه أو حذفه. ويمكن للشيخ إدارة فتح وغلق تسجيل الطلاب والمعلمين وتدوير رمز فريق التطوير في أي وقت.',
+      durationHintSec: 14,
+    },
+    {
+      id: 'scene_3_wirds_grading',
+      sceneKey: 'wirds_grading',
+      title: 'شريط الطلاب والتسميع والماضي واللوح',
+      badge: 'التسميع اليومي',
+      summaryPoints: [
+        'الضغط على أي طالب لفتح بطاقة التسميع الفورية',
+        'تحديد الماضي واللوح ورصد الدرجات من 10 إلى 7 أو إعادة',
+        'الترحيل التلقائي لليوم التالي عند اختيار إعادة',
+      ],
+      narration:
+        'يستطيع الشيخ والمعلم الدخول من شريط الطلاب مباشرة لتحديد مقدار الماضي واللوح لكل طالب ورصد درجته من عشرة إلى سبعة أو اختيار إعادة، حيث يتم ترحيل المقرر تلقائياً لليوم التالي مع مراعاة الطالب الخاتم بالماضي فقط.',
+      durationHintSec: 15,
+    },
+    {
+      id: 'scene_4_attendance_cron',
+      sceneKey: 'attendance_cron',
+      title: 'نظام الحضور والغياب وتجدد اليوم 3 صباحاً',
+      badge: 'الحضور والغياب',
+      summaryPoints: [
+        'تجدد اليوم الدراسي تلقائياً الساعة 3:00 صباحاً بتوقيت القاهرة',
+        'تحديد حاضر أو غائب أو بعذر مباشرة من شريط الطالب',
+        'خصم 20 نقطة عند الغياب واستردادها تلقائياً عند التصحيح',
+      ],
+      narration:
+        'تعتمد المنصة على توقيت القاهرة في تجديد اليوم الدراسي تلقائياً كل يوم الساعة الثالثة صباحاً. ومن شريط اسم الطالب يتم تسجيل الحضور أو الغياب أو العذر، مع خصم عشرين نقطة تلقائياً عند الغياب واستردادها بالمعاملة العكسية عند تصحيح الحالة.',
+      durationHintSec: 16,
+    },
+    {
+      id: 'scene_5_points_rewards',
+      sceneKey: 'points_rewards',
+      title: 'نظام النقاط والمكافآت وتنظيم الحلقات',
+      badge: 'التحفيز والحلقات',
+      summaryPoints: [
+        'نقاط الحفظ اليومي مع خصم التكرار بشفافية كاملة',
+        'كتالوج الجوائز وطلبات الاستبدال الموثقة للطلاب',
+        'إدارة الحلقات القرآنية واعتماد حسابات المعلمين',
+      ],
+      narration:
+        'يحصل كل طالب على سجل شفاف للنقاط يجمع نقاط الحفظ اليومي والمكافآت ويحسب خصم التكرار بدقة، مع كتالوج جوائز لتحفيز الطلاب وتقديم طلبات المكافآت، إلى جانب تنظيم الحلقات واعتماد المعلمين الجدد.',
+      durationHintSec: 14,
+    },
+    {
+      id: 'scene_6_ai_voice_control',
+      sceneKey: 'ai_voice_control',
+      title: 'المساعد الصوتي الذكي والأوامر المباشرة',
+      badge: 'الذكاء الاصطناعي',
+      summaryPoints: [
+        'محادثة صوتية باللغة العربية وقراءة الرد صوتياً',
+        'تنفيذ أوامر الشيخ مباشرة على الطلاب والمعلمين',
+        'ضبط إعدادات المنصة والنقاط والحضور بالأمر الصوتي',
+      ],
+      narration:
+        'يدعم المساعد الذكي التحدث الصوتي المباشر باللغة العربية، كما ينفذ أوامر فضيلة الشيخ فعلياً على المنصة كلها مثل تعديل الإعدادات وإدارة الطلاب والمعلمين والحضور والدرجات، ثم يرد بالصوت العربي الواضح.',
+      durationHintSec: 14,
+    },
+    {
+      id: 'scene_7_community_support',
+      sceneKey: 'community_support',
+      title: 'جروب المنصة الجماعي والدعم الفني الداخلي',
+      badge: 'التواصل والدعم',
+      summaryPoints: [
+        'جروب جماعي فوري مع مشاركة الصور والتفاعل المباشر',
+        'تذاكر دعم فني بين الطالب وفريق التطوير بالصور',
+        'معاينة إدارية موثقة لحل مشكلات الحسابات',
+      ],
+      narration:
+        'للتواصل السريع تضم المنصة جروب المنصة الجماعي لجميع الأعضاء مع إرسال الصور، إضافة إلى نظام تذاكر الدعم الفني الداخلي الذي يربط الطالب بفريق التطوير لحل أي مشكلة أو معاينة الحساب بتوثيق كامل في سجل التدقيق.',
+      durationHintSec: 14,
+    },
+    {
+      id: 'scene_8_team_database_lock',
+      sceneKey: 'team_database_lock',
+      title: 'لوحة فريق التطوير والحفظ السحابي وقفل التحديثات',
+      badge: 'البنية والأمان',
+      summaryPoints: [
+        'حفظ دائم على قاعدة بيانات PostgreSQL السحابية',
+        'تشخيص الأعطال وفحص سلامة البيانات وسجل التدقيق',
+        'زر قفل المنصة مؤقتاً وقت التحديثات لحين انتهاء الصيانة',
+      ],
+      narration:
+        'وتختص لوحة فريق التطوير بأدوات التشغيل الدائم عبر قاعدة بيانات سحابية تحفظ جميع البيانات باستمرار، مع أدوات تشخيص الأعطال وسجل التدقيق وزر قفل المنصة الذي يغلق الدخول مؤقتاً وقت التحديثات حتى يعيد الفريق فتحها.',
+      durationHintSec: 15,
+    },
+  ];
+
+  const selected =
+    focusRole === 'sheikh_teacher'
+      ? [allScenes[1], allScenes[2], allScenes[3], allScenes[4], allScenes[5], allScenes[6]]
+      : focusRole === 'student'
+      ? [allScenes[0], allScenes[2], allScenes[3], allScenes[4], allScenes[5], allScenes[6]]
+      : focusRole === 'team'
+      ? [allScenes[0], allScenes[1], allScenes[5], allScenes[6], allScenes[7]]
+      : allScenes;
+
+  return {
+    title: `فيديو الشرح التفاعلي — ${academyName}`,
+    subtitle: 'جولة مرئية ومسموعة بالذكاء الاصطناعي في جميع أقسام المنصة',
+    focusRole,
+    model: 'gemini-3.8-flash-lite-tts',
+    scriptSource: 'curated_fallback',
+    modelNotice:
+      'تم عرض السيناريو الإرشادي المعتمد مع التعليق الصوتي بالذكاء الاصطناعي نظراً لازدحام خادم النصوص مؤقتاً.',
+    scenes: selected,
+  };
+}
+
+const tourAudioCache = new Map<string, string>();
+
+export async function generatePlatformTourScript(params: {
+  focusRole?: TourFocusRole;
+}): Promise<PlatformTourScript> {
+  const ai = getAiClient();
+  if (!ai) {
+    throw new Error('خدمة الذكاء الاصطناعي غير متصلة بمفتاح API على الخادم حالياً.');
+  }
+
+  const settings = await db.get<{ academy_name: string }>(
+    'SELECT academy_name FROM platform_settings WHERE id = 1'
+  );
+  const academyName =
+    settings?.academy_name || 'منصة مكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم';
+
+  const focusRole: TourFocusRole =
+    params.focusRole && ['all', 'sheikh_teacher', 'student', 'team'].includes(params.focusRole)
+      ? params.focusRole
+      : 'all';
+
+  const focusInstruction =
+    focusRole === 'sheikh_teacher'
+      ? 'ركّز بشكل خاص على تجربة فضيلة الشيخ المالك والمعلمين: التسميع، الماضي واللوح، الحضور، الإعدادات، والمساعد الصوتي التنفيذي، في 6 مشاهد متسلسلة.'
+      : focusRole === 'student'
+      ? 'ركّز بشكل خاص على تجربة الطالب وولي الأمر: تعدد الحسابات على نفس الجهاز، متابعة الماضي واللوح، النقاط والمكافآت، جروب المنصة، والدعم الفني، في 6 مشاهد واضحة.'
+      : focusRole === 'team'
+      ? 'ركّز بشكل خاص على أدوات فريق التطوير: حفظ البيانات الدائم بـ PostgreSQL على السحابة، سجل التدقيق والتشخيص، معاينة حساب الطالب، وزر قفل المنصة وقت التحديثات، في 6 مشاهد.'
+      : 'قدّم جولة شاملة تغطي جميع أجزاء المنصة الثمانية دون استثناء، بترتيب منطقي ومشاهد متكاملة.';
+
+  const systemPrompt = [
+    `أنت مخرج ومقدم فيديو تعريفي احترافي لـ «${academyName}».`,
+    'مهمتك كتابة سيناريو فيديو مرئي ومسموع باللغة العربية الفصحى الواضحة والسلسة يشرح كل جزء من المنصة بدقة تامة دون اختلاق ميزات غير موجودة.',
+    focusInstruction,
+    'الحقائق الدقيقة للمنصة التي يجب الالتزام بها في الشرح:',
+    '1) intro_auth: بوابة الدخول بأربع صلاحيات (طالب بكود STD أو اسم المستخدم، معلم tch_، الشيخ المالك بالاسم والهاتف وكلمة المرور، وفريق التطوير برمز الدخول)، مع دعم ربط حتى 3 حسابات طلاب على نفس الجهاز للتبديل الفوري وتثبيت المنصة كتطبيق PWA.',
+    '2) sheikh_security: لوحة الشيخ المالك والأمان؛ حساب المالك محمي بالكامل من التعديل أو الحذف من أي طرف، مع إمكانية تدوير رمز دخول فريق التطوير وإدارة فتح وغلق التسجيل.',
+    '3) wirds_grading: شريط الطلاب التفاعلي للتسميع؛ يفتح الشيخ أو المعلم أي طالب لتحديد الماضي واللوح ورصد الدرجات (10، 9، 8، 7، أو إعادة)، وعند اختيار إعادة يترحل الورد تلقائياً لليوم التالي، والطالب الخاتم يظهر له الماضي فقط.',
+    '4) attendance_cron: الحضور والغياب الذكي؛ يتجدد اليوم الدراسي تلقائياً الساعة 3:00 صباحاً بتوقيت القاهرة، ويمكن تحديد الحضور أو الغياب أو العذر من شريط اسم الطالب مباشرة، ويُخصم 20 نقطة عند الغياب وتُسترد تلقائياً بمعاملة عكسية عند تصحيح الحالة.',
+    '5) points_rewards: نظام النقاط والمكافآت والحلقات؛ احتساب نقاط الحفظ اليومي وخصم التكرار، دفتر معاملات شفاف لكل طالب، كتالوج الجوائز وطلبات الاستبدال، وتنظيم الحلقات القرآنية واعتماد المعلمين.',
+    '6) ai_voice_control: المساعد الصوتي الذكي بالذكاء الاصطناعي؛ يدعم التحدث الصوتي المباشر بالعربية والرد الصوتي المسموع، وبأمر الشيخ ينفذ الإجراءات فعلياً على إعدادات المنصة والطلاب والمعلمين والنقاط والحضور والأوراد.',
+    '7) community_support: جروب المنصة الجماعي المباشر مع إرسال الصور، وتذاكر الدعم الفني بين الطالب وفريق التطوير مع ميزة المعاينة الإدارية لحساب الطالب الموثقة في سجل التدقيق.',
+    '8) team_database_lock: لوحة فريق التطوير؛ الحفظ الدائم للبيانات على PostgreSQL للعمل الكامل على Vercel Serverless، تشخيص الأعطال، وزر قفل المنصة وقت التحديثات الذي يغلق الوصول مؤقتاً لحين انتهاء الصيانة.',
+    'شروط الصياغة الصوتية لكل مشهد (narration): 40 إلى 60 كلمة عربية مضبوطة وسهلة النطق، بلا رموز تنسيق أو إيموجي، وsummaryPoints تحتوي 3 نقاط مختصرة جداً للعرض البصري داخل الفيديو.',
+  ].join('\n');
+
+  try {
+    const candidateModels = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const;
+    let usedModel: string = candidateModels[0];
+    let rawText = '';
+    let lastModelErr: unknown = null;
+
+    for (const candidateModel of candidateModels) {
+      try {
+        const response = await ai.models.generateContent({
+          model: candidateModel,
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text:
+                    focusRole === 'all'
+                      ? 'أنشئ سيناريو فيديو متكامل من 8 مشاهد يشرح كل جزء من المنصة بوضوح واحترافية.'
+                      : `أنشئ سيناريو فيديو من 6 مشاهد مخصص حسب التركيز (${focusRole}) يشرح أجزاء المنصة المرتبطة به بوضوح واحترافية.`,
+                },
+              ],
+            },
+          ],
+          config: {
+            systemInstruction: systemPrompt,
+            thinkingConfig:
+              candidateModel === 'gemini-4-hydrogen'
+                ? { thinkingLevel: ThinkingLevel.LOW }
+                : undefined,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                title: { type: Type.STRING },
+                subtitle: { type: Type.STRING },
+                scenes: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      sceneKey: {
+                        type: Type.STRING,
+                        enum: VALID_SCENE_KEYS,
+                      },
+                      title: { type: Type.STRING },
+                      badge: { type: Type.STRING },
+                      summaryPoints: {
+                        type: Type.ARRAY,
+                        items: { type: Type.STRING },
+                      },
+                      narration: { type: Type.STRING },
+                      durationHintSec: { type: Type.INTEGER },
+                    },
+                    required: ['sceneKey', 'title', 'badge', 'summaryPoints', 'narration', 'durationHintSec'],
+                  },
+                },
+              },
+              required: ['title', 'subtitle', 'scenes'],
+            },
+          },
+        });
+        rawText = response.text?.trim() || '';
+        if (rawText) {
+          usedModel = candidateModel;
+          break;
+        }
+      } catch (modelErr) {
+        lastModelErr = modelErr;
+      }
+    }
+
+    if (!rawText) {
+      throw lastModelErr || new Error('لم يُرجع الذكاء الاصطناعي نصاً.');
+    }
+
+    const parsed = JSON.parse(rawText) as {
+      title?: string;
+      subtitle?: string;
+      scenes?: Array<Partial<PlatformTourScene>>;
+    };
+
+    if (!Array.isArray(parsed.scenes) || parsed.scenes.length === 0) {
+      throw new Error('لم يُرجع الذكاء الاصطناعي مشاهد صالحة للفيديو.');
+    }
+
+    const sanitizedScenes: PlatformTourScene[] = parsed.scenes.slice(0, 10).map((s, idx) => {
+      const key =
+        s.sceneKey && VALID_SCENE_KEYS.includes(s.sceneKey as TourSceneKey)
+          ? (s.sceneKey as TourSceneKey)
+          : VALID_SCENE_KEYS[idx % VALID_SCENE_KEYS.length];
+      const narration =
+        typeof s.narration === 'string' && s.narration.trim()
+          ? cleanTextForSpeech(s.narration)
+          : 'شرح تفصيلي لجزء من أجزاء منصة تحفيظ القرآن الكريم.';
+      const points = Array.isArray(s.summaryPoints)
+        ? s.summaryPoints
+            .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+            .map((p) => p.trim().slice(0, 85))
+            .slice(0, 4)
+        : [];
+
+      return {
+        id: `scene_${idx + 1}_${key}`,
+        sceneKey: key,
+        title: typeof s.title === 'string' && s.title.trim() ? s.title.trim().slice(0, 80) : `المشهد ${idx + 1}`,
+        badge: typeof s.badge === 'string' && s.badge.trim() ? s.badge.trim().slice(0, 40) : `الجزء ${idx + 1}`,
+        summaryPoints: points.length > 0 ? points : ['شرح عملي للواجهة والصلاحيات'],
+        narration,
+        durationHintSec: Math.max(8, Math.min(35, Number(s.durationHintSec) || 14)),
+      };
+    });
+
+    return {
+      title:
+        typeof parsed.title === 'string' && parsed.title.trim()
+          ? parsed.title.trim()
+          : `فيديو الشرح التفاعلي — ${academyName}`,
+      subtitle:
+        typeof parsed.subtitle === 'string' && parsed.subtitle.trim()
+          ? parsed.subtitle.trim()
+          : 'جولة مرئية ومسموعة بالذكاء الاصطناعي في جميع أقسام المنصة',
+      focusRole,
+      model: usedModel,
+      scriptSource: 'gemini_live',
+      modelNotice: null,
+      scenes: sanitizedScenes,
+    };
+  } catch (err) {
+    const errText = String(err);
+    await logTechnical('warn', 'gemini_tour_video', 'استخدام السيناريو الإرشادي المعتمد مع التعليق الصوتي الذكي', errText);
+    if (/503|UNAVAILABLE|429|RESOURCE_EXHAUSTED|high demand|timeout|aborted/i.test(errText)) {
+      return buildCuratedPlatformTourScript(academyName, focusRole);
+    }
+    throw new Error('تعذر توليد سيناريو الفيديو بالذكاء الاصطناعي حالياً. يرجى المحاولة مرة أخرى.');
+  }
+}
+
+export async function synthesizeTourSceneAudio(text: string): Promise<string> {
+  const ttsAi = getTtsClient();
+  if (!ttsAi) {
+    throw new Error('خدمة التعليق الصوتي بالذكاء الاصطناعي غير متصلة بمفتاح API على الخادم.');
+  }
+  const cleaned = cleanTextForSpeech(text);
+  if (!cleaned) {
+    throw new Error('نص التعليق الصوتي فارغ.');
+  }
+  const cacheKey = crypto.createHash('sha256').update(cleaned).digest('hex');
+  const cached = tourAudioCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  const audioBase64 = await synthesizeArabicSpeech(cleaned);
+  if (!audioBase64) {
+    throw new Error('تعذر توليد التعليق الصوتي لهذا المشهد حالياً.');
+  }
+
+  if (tourAudioCache.size >= 80) {
+    const firstKey = tourAudioCache.keys().next().value;
+    if (firstKey) tourAudioCache.delete(firstKey);
+  }
+  tourAudioCache.set(cacheKey, audioBase64);
+  return audioBase64;
+}
+
