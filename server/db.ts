@@ -1,9 +1,12 @@
-import Database from 'better-sqlite3';
+import type Database from 'better-sqlite3';
 import pg from 'pg';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { createRequire } from 'node:module';
 import { hashSecret, getInitialTeamCodeFromEnvOrDefault } from './security.ts';
+
+const require = createRequire(import.meta.url);
 
 // Ensure Postgres BIGINT (COUNT/SUM) and NUMERIC return JS numbers instead of strings
 pg.types.setTypeParser(20, (val: string) => parseInt(val, 10));
@@ -20,33 +23,54 @@ export interface DbClient {
   run(sql: string, ...params: unknown[]): Promise<RunResult>;
 }
 
-function getPostgresConnectionString(): string | null {
-  const candidates: Array<string | undefined> = [
-    process.env.POSTGRES_URL,
-    process.env.DATABASE_URL,
-    process.env.POSTGRES_PRISMA_URL,
-    process.env.POSTGRES_URL_NON_POOLING,
-    process.env.POSTGRES_URL_UNPOOLED,
-    process.env.DATABASE_URL_UNPOOLED,
-  ];
+const PG_URL_PRIORITY_KEYS = [
+  'STORAGE_URL',
+  'POSTGRES_URL',
+  'DATABASE_URL',
+  'STORAGE_POSTGRES_URL',
+  'STORAGE_DATABASE_URL',
+  'STORAGE_PRISMA_URL',
+  'STORAGE_POSTGRES_PRISMA_URL',
+  'STORAGE_URL_NON_POOLING',
+  'STORAGE_URL_UNPOOLED',
+  'STORAGE_POSTGRES_URL_NON_POOLING',
+  'POSTGRES_PRISMA_URL',
+  'POSTGRES_URL_NON_POOLING',
+  'POSTGRES_URL_UNPOOLED',
+  'DATABASE_URL_UNPOOLED',
+] as const;
+
+function resolvePostgresConnectionInfo(): { key: string; url: string } | null {
+  for (const key of PG_URL_PRIORITY_KEYS) {
+    const val = process.env[key];
+    if (typeof val === 'string' && /^postgres(ql)?:\/\//i.test(val.trim())) {
+      return { key, url: val.trim() };
+    }
+  }
   for (const [key, val] of Object.entries(process.env)) {
     if (
       typeof val === 'string' &&
-      /(POSTGRES_URL|DATABASE_URL|POSTGRES_PRISMA_URL|POSTGRES_URL_UNPOOLED|POSTGRES_URL_NON_POOLING)$/i.test(key)
+      /(STORAGE_URL|POSTGRES_URL|DATABASE_URL|POSTGRES_PRISMA_URL|POSTGRES_URL_UNPOOLED|POSTGRES_URL_NON_POOLING|_URL)$/i.test(
+        key
+      ) &&
+      /^postgres(ql)?:\/\//i.test(val.trim())
     ) {
-      candidates.push(val);
-    }
-  }
-  for (const c of candidates) {
-    if (typeof c === 'string' && c.trim().length > 0 && /^postgres(ql)?:\/\//i.test(c.trim())) {
-      return c.trim();
+      return { key, url: val.trim() };
     }
   }
   return null;
 }
 
+function getPostgresConnectionString(): string | null {
+  return resolvePostgresConnectionInfo()?.url ?? null;
+}
+
+export function getActivePostgresEnvName(): string | null {
+  return resolvePostgresConnectionInfo()?.key ?? null;
+}
+
 export function isPostgresMode(): boolean {
-  return Boolean(getPostgresConnectionString());
+  return Boolean(resolvePostgresConnectionInfo());
 }
 
 export function isServerlessRuntime(): boolean {
@@ -113,36 +137,63 @@ function toPgSql(sql: string): string {
 }
 
 function shouldReturnIdOnInsert(sql: string): boolean {
-  const trimmed = sql.trimStart().toUpperCase();
-  if (!trimmed.startsWith('INSERT INTO ')) return false;
+  const trimmed = sql.trimStart();
+  if (!/^INSERT\s+INTO\s+/i.test(trimmed)) return false;
   if (/\bRETURNING\b/i.test(sql)) return false;
   if (/\bINSERT\s+INTO\s+(team_login_attempts|student_device_profiles)\b/i.test(sql)) return false;
   return true;
 }
 
-let pgPool: pg.Pool | null = null;
+declare global {
+  var __emaraPgPool: pg.Pool | undefined;
+  var __emaraPgConnStr: string | undefined;
+}
+
 let sqliteInstance: Database.Database | null = null;
 let sqliteTxQueue: Promise<void> = Promise.resolve();
 
 function getPgPool(): pg.Pool {
-  if (!pgPool) {
-    const connStr = getPostgresConnectionString()!;
-    const isLocal = /localhost|127\.0\.0\.1/i.test(connStr);
-    pgPool = new pg.Pool({
-      connectionString: connStr,
-      ssl: isLocal ? false : { rejectUnauthorized: false },
-      max: 6,
-      idleTimeoutMillis: 20_000,
-    });
+  const connStr = getPostgresConnectionString();
+  if (!connStr) {
+    throw new Error('لم يتم العثور على رابط قاعدة بيانات PostgreSQL (STORAGE_URL أو POSTGRES_URL أو DATABASE_URL).');
   }
-  return pgPool;
+  if (!globalThis.__emaraPgPool || globalThis.__emaraPgConnStr !== connStr) {
+    if (globalThis.__emaraPgPool) {
+      globalThis.__emaraPgPool.end().catch(() => undefined);
+    }
+    const isLocal = /localhost|127\.0\.0\.1/i.test(connStr);
+    const sslDisabled = /[?&]sslmode=disable\b/i.test(connStr);
+    const pool = new pg.Pool({
+      connectionString: connStr,
+      ssl: isLocal || sslDisabled ? false : { rejectUnauthorized: false },
+      max: isServerlessRuntime() ? 5 : 8,
+      idleTimeoutMillis: 15_000,
+      connectionTimeoutMillis: 15_000,
+      allowExitOnIdle: isServerlessRuntime(),
+    });
+    pool.on('error', (err) => {
+      console.error('PostgreSQL pool error:', err);
+    });
+    globalThis.__emaraPgPool = pool;
+    globalThis.__emaraPgConnStr = connStr;
+  }
+  return globalThis.__emaraPgPool;
 }
 
 function getSqlite(): Database.Database {
   if (!sqliteInstance) {
+    let BetterSqlite: typeof Database;
+    try {
+      BetterSqlite = require('better-sqlite3') as typeof Database;
+    } catch (err) {
+      throw new Error(
+        'بيئة التشغيل الحالية تتطلب ربط قاعدة بيانات PostgreSQL عبر متغير البيئة STORAGE_URL أو POSTGRES_URL أو DATABASE_URL.',
+        { cause: err }
+      );
+    }
     const dataDir = resolveWritableDataDir();
     const dbPath = path.join(dataDir, 'platform.db');
-    sqliteInstance = new Database(dbPath);
+    sqliteInstance = new BetterSqlite(dbPath);
     sqliteInstance.pragma('journal_mode = WAL');
     sqliteInstance.pragma('foreign_keys = ON');
   }
@@ -770,10 +821,17 @@ const POSTGRES_SCHEMA_SQL = `
   END;
   $$ LANGUAGE plpgsql;
 
-  DROP TRIGGER IF EXISTS enforce_max_three_student_accounts ON student_device_accounts;
-  CREATE TRIGGER enforce_max_three_student_accounts
-  BEFORE INSERT ON student_device_accounts
-  FOR EACH ROW EXECUTE FUNCTION check_max_three_student_accounts();
+  DO $$
+  BEGIN
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_trigger WHERE tgname = 'enforce_max_three_student_accounts'
+    ) THEN
+      CREATE TRIGGER enforce_max_three_student_accounts
+      BEFORE INSERT ON student_device_accounts
+      FOR EACH ROW EXECUTE FUNCTION check_max_three_student_accounts();
+    END IF;
+  END
+  $$;
 
   CREATE TABLE IF NOT EXISTS memorization_records (
     id SERIAL PRIMARY KEY,
@@ -1017,69 +1075,146 @@ const POSTGRES_SCHEMA_SQL = `
 `;
 
 export async function initDatabase(): Promise<void> {
+  const now = new Date().toISOString();
+
   if (isPostgresMode()) {
-    await db.exec(POSTGRES_SCHEMA_SQL);
-    await db.exec(`ALTER TABLE users ADD COLUMN IF NOT EXISTS is_khatem INTEGER NOT NULL DEFAULT 0;`);
-    await db.exec(`ALTER TABLE rewards ADD COLUMN IF NOT EXISTS image_url TEXT;`);
-  } else {
-    await db.exec(SQLITE_SCHEMA_SQL);
-    const userCols = await db.all<{ name: string }>(`PRAGMA table_info(users)`);
-    if (!userCols.some((c) => c.name === 'is_khatem')) {
-      await db.exec(`ALTER TABLE users ADD COLUMN is_khatem INTEGER NOT NULL DEFAULT 0;`);
-    }
-    const rewardCols = await db.all<{ name: string }>(`PRAGMA table_info(rewards)`);
-    if (!rewardCols.some((c) => c.name === 'image_url')) {
-      await db.exec(`ALTER TABLE rewards ADD COLUMN image_url TEXT;`);
-    }
-    const wirdSchema = await db.get<{ sql: string }>(
-      `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'student_wirds'`
-    );
-    if (wirdSchema?.sql && !/AUTOINCREMENT/i.test(wirdSchema.sql)) {
-      await db.exec(`
-        PRAGMA foreign_keys = OFF;
-        BEGIN IMMEDIATE;
-        ALTER TABLE student_wirds RENAME TO student_wirds_legacy;
-        CREATE TABLE student_wirds (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          student_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-          wird_type TEXT NOT NULL CHECK (wird_type IN ('madi', 'lawh')),
-          content_title TEXT NOT NULL,
-          notes TEXT,
-          target_date TEXT NOT NULL,
-          status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'graded')),
-          grade TEXT,
-          numeric_score INTEGER,
-          is_repeat_carryover INTEGER NOT NULL DEFAULT 0,
-          parent_wird_id INTEGER,
-          next_assigned INTEGER NOT NULL DEFAULT 0,
-          assigned_by_role TEXT NOT NULL,
-          assigned_by_id INTEGER,
-          assigned_by_label TEXT NOT NULL,
-          graded_by_role TEXT,
-          graded_by_id INTEGER,
-          graded_by_label TEXT,
-          graded_at TEXT,
-          created_at TEXT NOT NULL
-        );
-        INSERT INTO student_wirds (
-          id, student_id, wird_type, content_title, notes, target_date, status, grade, numeric_score,
-          is_repeat_carryover, parent_wird_id, next_assigned, assigned_by_role, assigned_by_id, assigned_by_label,
-          graded_by_role, graded_by_id, graded_by_label, graded_at, created_at
-        )
-        SELECT
-          COALESCE(id, rowid), student_id, wird_type, content_title, notes, target_date, status, grade, numeric_score,
-          is_repeat_carryover, parent_wird_id, next_assigned, assigned_by_role, assigned_by_id, assigned_by_label,
-          graded_by_role, graded_by_id, graded_by_label, graded_at, created_at
-        FROM student_wirds_legacy;
-        DROP TABLE student_wirds_legacy;
-        CREATE INDEX IF NOT EXISTS idx_student_wirds_student ON student_wirds(student_id, status, target_date DESC);
-        COMMIT;
-        PRAGMA foreign_keys = ON;
+    const client = await getPgPool().connect();
+    try {
+      await client.query('SELECT pg_advisory_lock(928374651)');
+      const pgClient = makePgClient(client);
+
+      await client.query(POSTGRES_SCHEMA_SQL);
+      await client.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS is_khatem INTEGER NOT NULL DEFAULT 0;`);
+      await client.query(`ALTER TABLE rewards ADD COLUMN IF NOT EXISTS image_url TEXT;`);
+
+      // Ensure legacy Postgres team_audit_logs check constraint allows 'ai'
+      await client.query(`
+        DO $$
+        DECLARE
+          constraint_rec RECORD;
+        BEGIN
+          FOR constraint_rec IN
+            SELECT conname
+            FROM pg_constraint
+            WHERE conrelid = 'team_audit_logs'::regclass
+              AND contype = 'c'
+              AND pg_get_constraintdef(oid) LIKE '%actor_type%'
+              AND pg_get_constraintdef(oid) NOT LIKE '%''ai''%'
+          LOOP
+            EXECUTE format('ALTER TABLE team_audit_logs DROP CONSTRAINT %I', constraint_rec.conname);
+            ALTER TABLE team_audit_logs
+              ADD CONSTRAINT team_audit_logs_actor_type_check
+              CHECK (actor_type IN ('team', 'sheikh', 'teacher', 'student', 'system', 'ai'));
+          END LOOP;
+        END
+        $$;
       `);
+
+      const initialCode = getInitialTeamCodeFromEnvOrDefault();
+      await pgClient.run(
+        `INSERT INTO team_access_settings (id, access_code_hash, is_enabled, updated_at)
+         VALUES (1, ?, 1, ?)
+         ON CONFLICT (id) DO NOTHING`,
+        hashSecret(initialCode),
+        now
+      );
+      if (process.env.TEAM_ACCESS_CODE?.trim()) {
+        await pgClient.run(
+          `UPDATE team_access_settings SET access_code_hash = ?, updated_at = ? WHERE id = 1`,
+          hashSecret(process.env.TEAM_ACCESS_CODE.trim()),
+          now
+        );
+      }
+
+      await pgClient.run(
+        `INSERT INTO platform_settings (
+          id, academy_name, daily_memorization_points, repetition_deduction_points,
+          absence_deduction_points, auto_absence_enabled, auto_absence_hour_cairo,
+          student_registration_open, teacher_registration_open, ai_enabled,
+          ai_allow_points_modification, ai_allow_admin_operations, ai_system_rules,
+          maintenance_mode, updated_at
+        ) VALUES (
+          1, 'منصة مكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم', 15, 5, 20, 0, 8, 1, 1, 1, 0, 0,
+          'أنت مساعد ذكي متخصص في تعليم القرآن الكريم وأحكام التجويد وتنظيم خطط الحفظ والمراجعة بأسلوب تربوي لطيف وباللغة العربية الفصحى.',
+          0, ?
+        )
+        ON CONFLICT (id) DO NOTHING`,
+        now
+      );
+      await pgClient.run(
+        'UPDATE platform_settings SET auto_absence_enabled = 0, updated_at = ? WHERE id = 1 AND auto_absence_enabled != 0',
+        now
+      );
+
+      const groupRow = await pgClient.get<{ c: number }>('SELECT COUNT(*) as c FROM groups');
+      if ((groupRow?.c ?? 0) === 0) {
+        const insertSql = `INSERT INTO groups (name, schedule_days, description, daily_target_pages, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (name) DO NOTHING`;
+        await pgClient.run(insertSql, 'حلقة الفجر المباركة', 'السبت,الإثنين,الأربعاء', 'حلقة لحفظ القرآن الكريم مع مراجعة يومية وتصحيح التلاوة', 2, now);
+        await pgClient.run(insertSql, 'حلقة النور للإتقان', 'الأحد,الثلاثاء,الخميس', 'حلقة متقدمة لختم القرآن الكريم وإتقان أحكام التجويد', 3, now);
+        await pgClient.run(insertSql, 'حلقة البراعم التأسيسية', 'السبت,الأحد,الثلاثاء,الخميس', 'حلقة تأسيسية للحفظ من جزء عمّ وتبارك', 1, now);
+      }
+    } finally {
+      await client.query('SELECT pg_advisory_unlock(928374651)').catch(() => undefined);
+      client.release();
     }
+    return;
   }
 
-  const now = new Date().toISOString();
+  await db.exec(SQLITE_SCHEMA_SQL);
+  const userCols = await db.all<{ name: string }>(`PRAGMA table_info(users)`);
+  if (!userCols.some((c) => c.name === 'is_khatem')) {
+    await db.exec(`ALTER TABLE users ADD COLUMN is_khatem INTEGER NOT NULL DEFAULT 0;`);
+  }
+  const rewardCols = await db.all<{ name: string }>(`PRAGMA table_info(rewards)`);
+  if (!rewardCols.some((c) => c.name === 'image_url')) {
+    await db.exec(`ALTER TABLE rewards ADD COLUMN image_url TEXT;`);
+  }
+  const wirdSchema = await db.get<{ sql: string }>(
+    `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'student_wirds'`
+  );
+  if (wirdSchema?.sql && !/AUTOINCREMENT/i.test(wirdSchema.sql)) {
+    await db.exec(`
+      PRAGMA foreign_keys = OFF;
+      BEGIN IMMEDIATE;
+      ALTER TABLE student_wirds RENAME TO student_wirds_legacy;
+      CREATE TABLE student_wirds (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        student_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        wird_type TEXT NOT NULL CHECK (wird_type IN ('madi', 'lawh')),
+        content_title TEXT NOT NULL,
+        notes TEXT,
+        target_date TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'graded')),
+        grade TEXT,
+        numeric_score INTEGER,
+        is_repeat_carryover INTEGER NOT NULL DEFAULT 0,
+        parent_wird_id INTEGER,
+        next_assigned INTEGER NOT NULL DEFAULT 0,
+        assigned_by_role TEXT NOT NULL,
+        assigned_by_id INTEGER,
+        assigned_by_label TEXT NOT NULL,
+        graded_by_role TEXT,
+        graded_by_id INTEGER,
+        graded_by_label TEXT,
+        graded_at TEXT,
+        created_at TEXT NOT NULL
+      );
+      INSERT INTO student_wirds (
+        id, student_id, wird_type, content_title, notes, target_date, status, grade, numeric_score,
+        is_repeat_carryover, parent_wird_id, next_assigned, assigned_by_role, assigned_by_id, assigned_by_label,
+        graded_by_role, graded_by_id, graded_by_label, graded_at, created_at
+      )
+      SELECT
+        COALESCE(id, rowid), student_id, wird_type, content_title, notes, target_date, status, grade, numeric_score,
+        is_repeat_carryover, parent_wird_id, next_assigned, assigned_by_role, assigned_by_id, assigned_by_label,
+        graded_by_role, graded_by_id, graded_by_label, graded_at, created_at
+      FROM student_wirds_legacy;
+      DROP TABLE student_wirds_legacy;
+      CREATE INDEX IF NOT EXISTS idx_student_wirds_student ON student_wirds(student_id, status, target_date DESC);
+      COMMIT;
+      PRAGMA foreign_keys = ON;
+    `);
+  }
 
   // Initialize team access settings if missing (or update from env if explicitly set)
   const existingTeamAccess = await db.get('SELECT id FROM team_access_settings WHERE id = 1');

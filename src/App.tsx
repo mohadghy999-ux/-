@@ -5,6 +5,7 @@ import {
   loadStoredDeviceCredentials,
   saveStoredDeviceCredentials,
   setImpersonationId,
+  setMaintenanceHandler,
   setMemoryToken,
   setUnauthorizedHandler,
 } from './lib/api';
@@ -14,6 +15,7 @@ import { AuthPortal } from './components/AuthPortal';
 import { StudentDashboard } from './components/StudentDashboard';
 import { AdminDashboard } from './components/AdminDashboard';
 import { OfflineBanner } from './components/PWAInstallButton';
+import { MaintenanceLockScreen } from './components/MaintenanceLockScreen';
 
 export default function App() {
   const [bootstrap, setBootstrap] = useState<BootstrapData | null>(null);
@@ -97,8 +99,14 @@ export default function App() {
       setTokenVersion((v) => v + 1);
       setAuthNotice(msg || 'انتهت صلاحية الجلسة، يرجى إعادة تسجيل الدخول.');
     });
-    return () => setUnauthorizedHandler(null);
-  }, []);
+    setMaintenanceHandler(() => {
+      loadBootstrap();
+    });
+    return () => {
+      setUnauthorizedHandler(null);
+      setMaintenanceHandler(null);
+    };
+  }, [loadBootstrap]);
 
   useEffect(() => {
     loadBootstrap();
@@ -106,10 +114,31 @@ export default function App() {
     restoreSession();
   }, [loadBootstrap, initDeviceProfile, restoreSession]);
 
+  useEffect(() => {
+    if (!bootstrap?.maintenanceMode || session?.role === 'team') return;
+    const timer = window.setInterval(() => {
+      loadBootstrap();
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [bootstrap?.maintenanceMode, session?.role, loadBootstrap]);
+
   useRealtime(
     session ? (session.kind === 'team' ? 'team' : 'user') : null,
     tokenVersion,
     (evt) => {
+      if (evt.type === 'platform:maintenance') {
+        const payload = evt.payload as { maintenanceMode?: boolean } | undefined;
+        if (typeof payload?.maintenanceMode === 'boolean') {
+          setBootstrap((prev) => (prev ? { ...prev, maintenanceMode: payload.maintenanceMode! } : prev));
+        }
+        loadBootstrap();
+        return;
+      }
+      if (evt.type === 'support:poll') {
+        loadBootstrap();
+        setRealtimeTick((t) => t + 1);
+        return;
+      }
       if (
         evt.type.startsWith('support:') ||
         evt.type.startsWith('community:') ||
@@ -278,9 +307,19 @@ export default function App() {
     );
   }
 
+  const isLockedForCurrentUser = Boolean(bootstrap.maintenanceMode) && session?.role !== 'team';
+
   return (
     <>
-      {!session ? (
+      {isLockedForCurrentUser ? (
+        <MaintenanceLockScreen
+          academyName={bootstrap.academyName}
+          hasUserSession={Boolean(session)}
+          onRefreshStatus={loadBootstrap}
+          onLogout={session ? handleLogout : undefined}
+          onTeamAuthenticated={handleAuthenticated}
+        />
+      ) : !session ? (
         <AuthPortal
           bootstrap={bootstrap}
           deviceAccounts={deviceAccounts}
@@ -310,6 +349,7 @@ export default function App() {
           session={session}
           realtimeTick={realtimeTick}
           persistentDbConfigured={bootstrap.persistentDbConfigured}
+          onRefreshBootstrap={loadBootstrap}
           onUpdateUser={handleUpdateSessionUser}
           onStartImpersonation={handleStartImpersonation}
           onLogout={handleLogout}

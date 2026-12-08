@@ -108,9 +108,14 @@ export function saveStoredDeviceCredentials(creds: StoredDeviceCredentials): voi
 }
 
 let onUnauthorizedCallback: ((message: string) => void) | null = null;
+let onMaintenanceCallback: (() => void) | null = null;
 
 export function setUnauthorizedHandler(cb: ((message: string) => void) | null): void {
   onUnauthorizedCallback = cb;
+}
+
+export function setMaintenanceHandler(cb: (() => void) | null): void {
+  onMaintenanceCallback = cb;
 }
 
 export async function apiRequest<T = unknown>(
@@ -137,6 +142,9 @@ export async function apiRequest<T = unknown>(
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const msg = typeof data?.error === 'string' ? data.error : 'حدث خطأ أثناء الاتصال بالخادم.';
+    if (res.status === 503 && data?.code === 'MAINTENANCE_MODE' && onMaintenanceCallback) {
+      onMaintenanceCallback();
+    }
     if (res.status === 401 && sentToken && !path.includes('/api/auth/') && !path.endsWith('/login')) {
       setMemoryToken(null);
       setImpersonationId(null);

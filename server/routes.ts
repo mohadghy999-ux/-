@@ -2,9 +2,11 @@ import type { Express, Request, Response, NextFunction, RequestHandler } from 'e
 import crypto from 'node:crypto';
 import {
   db,
+  getActivePostgresEnvName,
   getDatabaseHealthStatus,
   isPersistentStorageReady,
   isPostgresMode,
+  isServerlessRuntime,
   logAudit,
   logTechnical,
 } from './db.ts';
@@ -81,6 +83,18 @@ function getClientIp(req: Request): string {
   return req.ip || 'unknown';
 }
 
+async function isPlatformMaintenanceActive(): Promise<boolean> {
+  const row = await db.get<{ maintenance_mode: number }>(
+    'SELECT maintenance_mode FROM platform_settings WHERE id = 1'
+  );
+  return Boolean(row?.maintenance_mode);
+}
+
+const MAINTENANCE_ERROR_PAYLOAD = {
+  error: 'المنصة مغلقة حالياً وقت التحديثات من قِبل فريق العمل. سيتم فتحها فور الانتهاء.',
+  code: 'MAINTENANCE_MODE',
+};
+
 const authenticate = ah(async (req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> => {
   const token = getBearerToken(req);
   if (!token) {
@@ -154,6 +168,11 @@ const authenticate = ah(async (req: AuthenticatedRequest, res: Response, next: N
 
   if (userSess.status !== 'active') {
     res.status(403).json({ error: 'هذا الحساب غير نشط حالياً.' });
+    return;
+  }
+
+  if (req.path !== '/api/auth/logout' && req.path !== '/api/auth/me' && (await isPlatformMaintenanceActive())) {
+    res.status(503).json(MAINTENANCE_ERROR_PAYLOAD);
     return;
   }
 
@@ -283,6 +302,24 @@ export function registerRoutes(app: Express): void {
   // ---------------------------------------------------------------------------
   // AUTHENTICATION: SHEIKH, TEACHER, STUDENT, TEAM
   // ---------------------------------------------------------------------------
+  // Block non-team authentication and device switching while platform is locked for updates
+  app.use(
+    [
+      '/api/auth/sheikh',
+      '/api/auth/teacher',
+      '/api/auth/student',
+      '/api/student-devices/add-account',
+      '/api/student-devices/switch',
+    ],
+    ah(async (_req, res, next) => {
+      if (await isPlatformMaintenanceActive()) {
+        res.status(503).json(MAINTENANCE_ERROR_PAYLOAD);
+        return;
+      }
+      next();
+    })
+  );
+
   app.post(
     '/api/auth/sheikh/register',
     ah(async (req, res) => {
@@ -2146,6 +2183,10 @@ export function registerRoutes(app: Express): void {
         return;
       }
 
+      if (target.role === 'teacher') {
+        await db.run('UPDATE groups SET teacher_id = NULL WHERE teacher_id = ?', targetId);
+      }
+
       await db.run('DELETE FROM users WHERE id = ?', targetId);
       await logAudit({
         actorType: req.auth!.role,
@@ -2691,6 +2732,13 @@ export function registerRoutes(app: Express): void {
       const current = (await db.get<Record<string, unknown>>('SELECT * FROM platform_settings WHERE id = 1')) || {};
       const now = new Date().toISOString();
 
+      const nextMaintenanceMode =
+        req.auth!.role === 'team' && b.maintenance_mode !== undefined
+          ? b.maintenance_mode
+            ? 1
+            : 0
+          : current.maintenance_mode;
+
       await db.run(
         `UPDATE platform_settings SET
           academy_name = ?,
@@ -2736,7 +2784,7 @@ export function registerRoutes(app: Express): void {
             : 0
           : current.ai_allow_admin_operations,
         typeof b.ai_system_rules === 'string' ? b.ai_system_rules : current.ai_system_rules,
-        b.maintenance_mode !== undefined ? (b.maintenance_mode ? 1 : 0) : current.maintenance_mode,
+        nextMaintenanceMode,
         now
       );
 
@@ -2750,7 +2798,48 @@ export function registerRoutes(app: Express): void {
         details: 'تحديث إعدادات المنصة / الذكاء الاصطناعي / النقاط',
       });
 
+      if (Number(current.maintenance_mode || 0) !== Number(nextMaintenanceMode || 0)) {
+        broadcastCommunityEvent('platform:maintenance', { maintenanceMode: Boolean(nextMaintenanceMode) });
+      }
+
       res.json({ ok: true, settings: await db.get('SELECT * FROM platform_settings WHERE id = 1') });
+    })
+  );
+
+  // Team-only quick toggle to lock or unlock the entire platform during updates
+  app.post(
+    '/api/team/maintenance',
+    authenticate,
+    requireRoles('team'),
+    ah(async (req: AuthenticatedRequest, res) => {
+      const enabled = Boolean(req.body?.enabled);
+      const now = new Date().toISOString();
+
+      await db.run(
+        'UPDATE platform_settings SET maintenance_mode = ?, updated_at = ? WHERE id = 1',
+        enabled ? 1 : 0,
+        now
+      );
+
+      await logAudit({
+        actorType: 'team',
+        actorId: req.auth!.teamSessionId,
+        actorLabel: req.auth!.label,
+        action: enabled ? 'platform_locked_for_updates' : 'platform_unlocked_after_updates',
+        targetType: 'platform_settings',
+        targetId: 1,
+        details: enabled
+          ? 'تم إغلاق المنصة بالكامل أمام المستخدمين لإجراء التحديثات'
+          : 'تم إلغاء القفل وإعادة فتح المنصة لجميع المستخدمين',
+      });
+
+      broadcastCommunityEvent('platform:maintenance', { maintenanceMode: enabled });
+
+      res.json({
+        ok: true,
+        maintenanceMode: enabled,
+        settings: await db.get('SELECT * FROM platform_settings WHERE id = 1'),
+      });
     })
   );
 
@@ -2816,7 +2905,9 @@ export function registerRoutes(app: Express): void {
     ah(async (_req, res) => {
       const tables = [
         'users',
+        'user_sessions',
         'groups',
+        'platform_settings',
         'team_access_settings',
         'team_sessions',
         'team_audit_logs',
@@ -2825,16 +2916,20 @@ export function registerRoutes(app: Express): void {
         'student_device_accounts',
         'memorization_records',
         'student_wirds',
+        'assignments',
         'attendance_records',
         'points_transactions',
         'absence_deduction_transactions',
+        'official_holidays',
         'student_support_conversations',
         'student_support_messages',
         'student_support_attachments',
         'student_support_internal_notes',
+        'platform_group_messages',
         'notifications',
         'rewards',
         'reward_requests',
+        'technical_logs',
       ];
 
       const tableCounts = await Promise.all(
@@ -2851,6 +2946,9 @@ export function registerRoutes(app: Express): void {
         integrityCheck: health.integrityCheck,
         foreignKeysEnabled: health.foreignKeysEnabled,
         engine: health.engine,
+        persistentDbConfigured: isPersistentStorageReady(),
+        connectionEnvVar: getActivePostgresEnvName(),
+        serverlessRuntime: isServerlessRuntime(),
         tableCounts,
       });
     })

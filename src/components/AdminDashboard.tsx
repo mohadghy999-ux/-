@@ -18,6 +18,7 @@ import {
   Image as ImageIcon,
   LifeBuoy,
   Lock,
+  LockOpen,
   LogOut,
   Megaphone,
   Menu,
@@ -59,6 +60,7 @@ interface AdminDashboardProps {
   session: AuthSession;
   realtimeTick: number;
   persistentDbConfigured?: boolean;
+  onRefreshBootstrap?: () => Promise<void> | void;
   onUpdateUser?: (user: AuthUser) => void;
   onStartImpersonation: (studentId: number, reason: string) => Promise<void>;
   onLogout: () => Promise<void>;
@@ -231,6 +233,10 @@ interface DatabaseStatus {
   status: string;
   integrityCheck: string;
   foreignKeysEnabled: boolean;
+  engine?: 'postgresql' | 'sqlite';
+  persistentDbConfigured?: boolean;
+  connectionEnvVar?: string | null;
+  serverlessRuntime?: boolean;
   tableCounts: Array<{ table: string; count: number }>;
 }
 
@@ -238,6 +244,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   session,
   realtimeTick,
   persistentDbConfigured,
+  onRefreshBootstrap,
   onUpdateUser,
   onStartImpersonation,
   onLogout,
@@ -251,6 +258,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [data, setData] = useState<AdminOverviewData | null>(null);
   const [dbStatus, setDbStatus] = useState<DatabaseStatus | null>(null);
   const [loading, setLoading] = useState(true);
+  const [maintenanceToggling, setMaintenanceToggling] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -836,6 +844,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  const handleTogglePlatformLock = async (enableLock: boolean) => {
+    setMaintenanceToggling(true);
+    setError(null);
+    try {
+      await apiRequest('/api/team/maintenance', {
+        method: 'POST',
+        body: JSON.stringify({ enabled: enableLock }),
+      });
+      showSuccess(
+        enableLock
+          ? 'تم إغلاق المنصة بالكامل أمام جميع المستخدمين لإجراء التحديثات.'
+          : 'تم إلغاء القفل وإعادة فتح المنصة لجميع المستخدمين.'
+      );
+      await Promise.all([loadOverview(), onRefreshBootstrap ? Promise.resolve(onRefreshBootstrap()) : Promise.resolve()]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر تغيير حالة قفل المنصة.');
+    } finally {
+      setMaintenanceToggling(false);
+    }
+  };
+
 
   const handleSendNotification = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -920,6 +949,32 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <span className="hidden md:inline text-xs font-bold text-slate-600">
               {isTeam ? 'أهلاً بفريق التطوير' : isSheikh ? `أهلاً بالشيخ ${session.label}` : `أهلاً بالمعلم ${session.label}`}
             </span>
+            {isTeam && data && (
+              <button
+                type="button"
+                disabled={maintenanceToggling}
+                onClick={() => handleTogglePlatformLock(!Boolean(data.settings.maintenance_mode))}
+                className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-bold transition cursor-pointer disabled:opacity-50 ${
+                  data.settings.maintenance_mode
+                    ? 'bg-emerald-600 text-white hover:bg-emerald-700 shadow-xs'
+                    : 'bg-rose-600 text-white hover:bg-rose-700 shadow-xs'
+                }`}
+              >
+                {data.settings.maintenance_mode ? (
+                  <>
+                    <LockOpen className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">إلغاء القفل وفتح المنصة</span>
+                    <span className="sm:hidden">فتح المنصة</span>
+                  </>
+                ) : (
+                  <>
+                    <Lock className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">قفل المنصة للتحديثات</span>
+                    <span className="sm:hidden">قفل المنصة</span>
+                  </>
+                )}
+              </button>
+            )}
             <button
               type="button"
               onClick={loadOverview}
@@ -983,9 +1038,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         {/* Main Viewport */}
         <main className="flex-1 min-w-0 space-y-6">
+          {isTeam && data?.settings?.maintenance_mode ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs sm:text-sm font-bold text-rose-900">
+              <div className="flex items-center gap-2">
+                <Lock className="h-4 w-4 shrink-0 text-rose-600" />
+                <span>
+                  المنصة مقفولة حالياً وقت التحديثات: لا يمكن للطلاب أو المعلمين أو الشيخ أو الزوار الدخول، والمتاح فقط هو لوحة فريق العمل.
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={maintenanceToggling}
+                onClick={() => handleTogglePlatformLock(false)}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+              >
+                <LockOpen className="h-3.5 w-3.5" />
+                فتح المنصة الآن
+              </button>
+            </div>
+          ) : null}
           {persistentDbConfigured === false && !isTeacher && (
             <div className="rounded-2xl border border-amber-200 bg-amber-50/90 px-4 py-3 text-xs font-semibold text-amber-950">
-              تنبيه: قاعدة البيانات السحابية (Neon Postgres) غير مربوطة بعد في Vercel، لذلك لن تبقى البيانات ثابتة بين الجلسات. اربطها من Storage ← Neon ثم اضغط Redeploy.
+              تنبيه: قاعدة البيانات الدائمة PostgreSQL غير مربوطة بعد في Vercel، لذلك لن تبقى البيانات ثابتة بين الطلبات. أضف رابط قاعدة البيانات في متغير البيئة{' '}
+              <span className="font-mono-num font-bold" dir="ltr">STORAGE_URL</span> أو{' '}
+              <span className="font-mono-num font-bold" dir="ltr">POSTGRES_URL</span> أو{' '}
+              <span className="font-mono-num font-bold" dir="ltr">DATABASE_URL</span> ثم أعد النشر (Redeploy).
             </div>
           )}
           {notice && (
@@ -1035,6 +1112,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
+                      {isTeam && (
+                        <button
+                          type="button"
+                          disabled={maintenanceToggling}
+                          onClick={() => handleTogglePlatformLock(!Boolean(data.settings.maintenance_mode))}
+                          className={`inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-bold whitespace-nowrap cursor-pointer disabled:opacity-50 ${
+                            data.settings.maintenance_mode
+                              ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                              : 'bg-rose-600 text-white hover:bg-rose-700'
+                          }`}
+                        >
+                          {data.settings.maintenance_mode ? (
+                            <>
+                              <LockOpen className="h-4 w-4" />
+                              إلغاء قفل التحديثات (فتح المنصة)
+                            </>
+                          ) : (
+                            <>
+                              <Lock className="h-4 w-4" />
+                              قفل المنصة وقت التحديثات
+                            </>
+                          )}
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => setSection('students')}
@@ -1726,16 +1827,42 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <div>
                       <h2 className="text-base font-bold text-slate-900">تشخيص وإصلاح المنصة</h2>
                       <p className="text-xs text-slate-500 mt-1">
-                        مراقبة السجلات التقنية والتأكد من استقرار المنصة وحفظ البيانات.
+                        مراقبة السجلات التقنية، وقفل المنصة بالكامل وقت التحديثات والصيانة.
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={loadOverview}
-                      className="rounded-lg bg-emerald-800 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-900 cursor-pointer"
-                    >
-                      تحديث السجلات التقنية
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      {isTeam && (
+                        <button
+                          type="button"
+                          disabled={maintenanceToggling}
+                          onClick={() => handleTogglePlatformLock(!Boolean(data.settings.maintenance_mode))}
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-bold text-white cursor-pointer disabled:opacity-50 ${
+                            data.settings.maintenance_mode
+                              ? 'bg-emerald-600 hover:bg-emerald-700'
+                              : 'bg-rose-600 hover:bg-rose-700'
+                          }`}
+                        >
+                          {data.settings.maintenance_mode ? (
+                            <>
+                              <LockOpen className="h-4 w-4" />
+                              فتح المنصة بعد التحديث
+                            </>
+                          ) : (
+                            <>
+                              <Lock className="h-4 w-4" />
+                              قفل المنصة وقت التحديثات
+                            </>
+                          )}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={loadOverview}
+                        className="rounded-lg bg-emerald-800 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-900 cursor-pointer"
+                      >
+                        تحديث السجلات التقنية
+                      </button>
+                    </div>
                   </div>
 
                   <div className="rounded-xl border border-slate-200 bg-white p-6">
@@ -1785,10 +1912,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       </p>
                     </div>
                     {dbStatus && (
-                      <div className="flex items-center gap-2 text-xs font-bold text-emerald-800">
+                      <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-emerald-800">
                         <CheckCircle2 className="h-4 w-4" />
-                        الحالة: {dbStatus.integrityCheck} · المفاتيح الأجنبية:{' '}
-                        {dbStatus.foreignKeysEnabled ? 'مفعّلة' : 'معطّلة'}
+                        <span>
+                          المحرك:{' '}
+                          {dbStatus.engine === 'postgresql'
+                            ? `PostgreSQL دائم (${dbStatus.connectionEnvVar || 'STORAGE_URL'})`
+                            : 'SQLite محلي'}
+                        </span>
+                        <span>·</span>
+                        <span>الحالة: {dbStatus.integrityCheck}</span>
+                        <span>·</span>
+                        <span>المفاتيح الأجنبية: {dbStatus.foreignKeysEnabled ? 'مفعّلة' : 'معطّلة'}</span>
                       </div>
                     )}
                   </div>
@@ -2622,16 +2757,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <span className="rounded-xl bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-600">
                       الغياب التلقائي متوقف — يتم خصم الـ 20 نقطة فقط عند ضغط الشيخ أو المعلم على «غائب» للطالب.
                     </span>
-                    <label className="flex items-center gap-2">
-                      <input
-                        type="checkbox"
-                        checked={Boolean(settingsDraft.maintenance_mode)}
-                        onChange={(e) =>
-                          setSettingsDraft({ ...settingsDraft, maintenance_mode: e.target.checked ? 1 : 0 })
-                        }
-                      />
-                      تفعيل وضع الصيانة
-                    </label>
+                    {isTeam && (
+                      <label className="flex items-center gap-2 font-semibold text-rose-700">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(settingsDraft.maintenance_mode)}
+                          onChange={(e) =>
+                            setSettingsDraft({ ...settingsDraft, maintenance_mode: e.target.checked ? 1 : 0 })
+                          }
+                        />
+                        إغلاق المنصة بالكامل (وضع التحديثات والصيانة)
+                      </label>
+                    )}
                   </div>
                   <button
                     type="submit"
